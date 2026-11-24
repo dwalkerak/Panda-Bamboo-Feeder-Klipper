@@ -32,6 +32,10 @@ class String {
   friend String operator+(const String &a, const String &b) { return a.value + b.value; }
   bool startsWith(const String &s) const { return value.rfind(s.value, 0) == 0; }
   void remove(size_t n) { value.erase(n); }
+  void toLowerCase() {
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) { return (char)std::tolower(c); });
+  }
   void trim() {
     auto first = value.find_first_not_of(" \r\n\t");
     if (first == std::string::npos) { value.clear(); return; }

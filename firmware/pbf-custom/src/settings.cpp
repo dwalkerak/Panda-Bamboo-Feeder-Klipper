@@ -33,6 +33,19 @@ T clampValue(T v, T lo, T hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 
+bool assignFeederName(String &field, String name) {
+  name.trim();
+  name.toLowerCase();
+  if (name.isEmpty() || name.length() > kFeederNameMax) return false;
+  for (size_t i = 0; i < name.length(); i++) {
+    const char c = name[i];
+    const bool letter = c >= 'a' && c <= 'z';
+    if (!letter && !(i > 0 && (c == '_' || (c >= '0' && c <= '9')))) return false;
+  }
+  field = name;
+  return true;
+}
+
 void sanitize(Settings &s) {
   s.pressure_level = clampValue<uint8_t>(s.pressure_level, hw::kMinPressureLevel, hw::kMaxPressureLevel);
   if (!isfinite(s.steps_per_mm)) s.steps_per_mm = Settings().steps_per_mm;
@@ -95,6 +108,7 @@ Link link() {
   l.port = current.printer_port;
   l.api_key = current.api_key;
   l.sensor = current.sensor;
+  if (current.macro_link_enabled) l.macro_link_name = current.macro_link_name;
   return l;
 }
 
@@ -119,6 +133,10 @@ void load() {
   current.feed_distance_from_hub_main = prefs.getBool("hub_feed_reset", d.feed_distance_from_hub_main);
   current.stop_unload_at_hub_main = prefs.getBool("hub_unload", d.stop_unload_at_hub_main);
   current.hub_main_unload_extra_mm = prefs.getUShort("hub_unload_mm", d.hub_main_unload_extra_mm);
+  current.macro_link_enabled = prefs.getBool("macro_link_en", d.macro_link_enabled);
+  current.macro_link_name = d.macro_link_name;
+  assignFeederName(current.macro_link_name,
+                   prefs.getString("macro_name", prefs.getString("macro_prefix", d.macro_link_name)));
   current.stuck_mm = prefs.getUShort("stuck", d.stuck_mm);
   current.overfeed_mm = prefs.getUChar("overfeed", d.overfeed_mm);
   current.ptest_temp = prefs.getUShort("ptest_t", d.ptest_temp);
@@ -184,6 +202,8 @@ void save() {
   prefs.putBool("hub_feed_reset", current.feed_distance_from_hub_main);
   prefs.putBool("hub_unload", current.stop_unload_at_hub_main);
   prefs.putUShort("hub_unload_mm", current.hub_main_unload_extra_mm);
+  prefs.putBool("macro_link_en", current.macro_link_enabled);
+  prefs.putString("macro_name", current.macro_link_name);
   prefs.putUShort("stuck", current.stuck_mm);
   prefs.putUChar("overfeed", current.overfeed_mm);
   prefs.putUShort("ptest_t", current.ptest_temp);
@@ -246,6 +266,9 @@ void appendJson(String &out) {
   out += ",\"feed_distance_from_hub_main\":" + String(s.feed_distance_from_hub_main ? "true" : "false");
   out += ",\"stop_unload_at_hub_main\":" + String(s.stop_unload_at_hub_main ? "true" : "false");
   out += ",\"hub_main_unload_extra_mm\":" + String(s.hub_main_unload_extra_mm);
+  out += ",\"macro_link_enabled\":" + String(s.macro_link_enabled ? "true" : "false");
+  out += ",\"macro_link_name\":";
+  logbuf::appendJsonString(out, s.macro_link_name.c_str());
   out += ",\"stuck_mm\":" + String(s.stuck_mm);
   out += ",\"overfeed_mm\":" + String(s.overfeed_mm);
   out += ",\"ptest_temp\":" + String(s.ptest_temp);
@@ -352,6 +375,8 @@ bool applyValue(Settings &s, const String &name, const String &value) {
   else if (name == "stop_unload_at_hub_main") s.stop_unload_at_hub_main = on;
   else if (name == "hub_main_unload_extra_mm")
     valid = assignInteger(s.hub_main_unload_extra_mm, value, 0, kMaxHubUnloadExtraMm);
+  else if (name == "macro_link_enabled") s.macro_link_enabled = on;
+  else if (name == "macro_link_name") valid = assignFeederName(s.macro_link_name, value);
   else if (name == "stuck_mm") valid = assignInteger(s.stuck_mm, value, 30, 500);
   else if (name == "overfeed_mm") valid = assignInteger(s.overfeed_mm, value, 0, 25);
   else if (name == "ptest_temp") valid = assignInteger(s.ptest_temp, value, 150, 300);

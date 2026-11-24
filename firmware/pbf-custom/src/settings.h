@@ -20,6 +20,8 @@ struct Settings {
   bool feed_distance_from_hub_main = false;  // reset a load's distance on the first Hub Main rise
   bool stop_unload_at_hub_main = false;
   uint16_t hub_main_unload_extra_mm = 80;
+  bool macro_link_enabled = false;  // use Klipper's feeder selection and report telemetry
+  String macro_link_name = "pbf";
   uint16_t stuck_mm = 80;       // feeding this far without the carriage returning = stuck
   uint8_t overfeed_mm = 8;      // fed after the carriage leaves its rest position: how much slack
                                 // the buffer parks with. More = fewer top-ups; the buffer test
@@ -92,12 +94,14 @@ struct Link {
   uint16_t port = 0;
   String api_key;
   String sensor;
+  String macro_link_name;    // empty when Macro Link is disabled
 };
 
 namespace settings {
 constexpr uint16_t kMaxExtraMm = 5000;   // extruder_extra_mm
 constexpr uint16_t kMaxHubUnloadExtraMm = 1000;
 constexpr uint16_t kMaxMoveMm = 10000;   // load / unload distances, long enough for the extra above
+constexpr size_t kFeederNameMax = 24;
 
 Settings &get();
 Link link();  // safe to call from any task

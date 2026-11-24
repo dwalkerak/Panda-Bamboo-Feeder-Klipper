@@ -35,10 +35,17 @@ void print(Print &) {}
 namespace moonraker {
 Snapshot value;
 std::vector<std::string> scripts;
+uint32_t idle_ack = 0;
+bool moving_at_idle_ack = false;
 Snapshot snapshot() { return value; }
 bool isPrinting() { return value.fresh && value.print_state == PrintState::kPrinting; }
 void sendGcode(const char *script, bool) { scripts.push_back(script); }
 void notify(const char *, const char *) {}
+void acknowledgeIdle(uint32_t generation) {
+  idle_ack = generation;
+  moving_at_idle_ack = motor::isMoving();
+}
+#include "moonraker_under_test.inc"
 }
 namespace stats {
 int unload_jams = 0;
@@ -235,6 +242,22 @@ void settingsCases() {
   check(server.status == 400 && settings::get().stop_unload_at_hub_main &&
             settings::get().hub_main_unload_extra_mm == 35,
         "out-of-range hub retraction rejects the whole settings request");
+
+  check(!settings::get().macro_link_enabled && settings::get().macro_link_name == "pbf",
+        "Macro Link defaults to disabled with the pbf name");
+  server.fields = {{"macro_link_enabled", "true"}, {"macro_link_name", "  RIGHT_2  "}};
+  handleSettingsPost();
+  check(server.status == 200 && settings::get().macro_link_enabled &&
+            settings::get().macro_link_name == "right_2",
+        "Macro Link settings are applied and the name is normalized");
+  for (const char *bad : {"", "_RIGHT", "2RIGHT", "RIGHT SIDE", "RIGHT\nPAUSE",
+                          "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}) {
+    server.fields = {{"macro_link_enabled", "false"}, {"macro_link_name", bad}};
+    handleSettingsPost();
+    check(server.status == 400 && settings::get().macro_link_enabled &&
+              settings::get().macro_link_name == "right_2",
+          "invalid feeder name rejects the whole batch");
+  }
 }
 
 void cleanupCases() {
@@ -786,10 +809,36 @@ void hubCases() {
   check(hub::decode(2301) == hub::State::kUnavailable, "hub signal above range is unavailable");
 }
 
+void macroSelectionCases() {
+  settings::current = Settings();
+  moonraker::Snapshot selection;
+  check(!suspendUnselected(selection), "Macro Link off keeps original movement");
+  settings::current.macro_link_enabled = true;
+  selection.selection_generation = 7;
+  check(suspendUnselected(selection) && moonraker::idle_ack == 7,
+        "Macro Link starts inhibited and acknowledges idle locally");
+  selection.selection_ready = selection.fresh = true;
+  check(!suspendUnselected(selection), "fresh selection allows movement");
+  state = State::kFeeding;
+  motor::moving = true;
+  up_click_pending = back_click_pending = true;
+  io::events = {io::KeyEvent::kUpDown};
+  selection.selection_generation = 8;
+  selection.selection_ready = false;
+  check(suspendUnselected(selection) && state == State::kReady && moonraker::idle_ack == 8 &&
+            !moonraker::moving_at_idle_ack && !up_click_pending && !back_click_pending &&
+            io::events.empty(), "deselection halts the motor and drops pending input before ack");
+  selection.selection_ready = true;
+  selection.fresh = false;
+  motor::moving = true;
+  check(suspendUnselected(selection) && !motor::moving, "stale selection also stops motion");
+  settings::current = Settings();
+}
+
 int main() {
   settingsCases(); cleanupCases(); menuCases(); freeCases(); keyCases(); unloadCases();
-  relaxCases(); holdMessageCases(); hubCases(); hubMotionCases();
+  relaxCases(); holdMessageCases(); hubCases(); hubMotionCases(); macroSelectionCases();
   std::cout << "PASS: " << checks
             << " regression checks (settings/API, cleanup, menu, FREE, manual keys, unload limit, "
-               "cold relax, hold messages, filament hub)\n";
+               "cold relax, hold messages, filament hub, macro selection)\n";
 }

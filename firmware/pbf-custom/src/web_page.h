@@ -198,6 +198,8 @@ button.test.run{border-color:var(--warn);color:var(--warn)}
   <label>Hub 感測器偵測到耗材時重算進料距離<input type="checkbox" name="feed_distance_from_hub_main"></label>
   <label>Hub 感測器無料時停止退料<input type="checkbox" name="stop_unload_at_hub_main"></label>
   <label>Hub 感測器無料後額外退料 (mm)<input type="number" name="hub_main_unload_extra_mm" min="0" max="1000" step="1"></label>
+  <label>啟用 Klipper 巨集連結<input type="checkbox" name="macro_link_enabled"></label>
+  <label>供料器名稱<input name="macro_link_name" maxlength="24" required pattern="[A-Za-z][A-Za-z0-9_]*" autocapitalize="none" spellcheck="false"></label>
   </div>
   <div class="row" style="margin-top:10px"><button class="pri" type="submit">儲存設定</button><span class="mut" id="cfgmsg"></span></div>
 </form></div>
@@ -257,6 +259,8 @@ const EN_TEXT={'連線中…':'Connecting…','入料口':'Inlet','齒輪':'Gear
 'Hub 感測器偵測到耗材時重算進料距離':'Reset feed distance when Hub sensor detects filament',
 'Hub 感測器無料時停止退料':'Stop unload when Hub sensor clears',
 'Hub 感測器無料後額外退料 (mm)':'Extra retraction after Hub sensor clears (mm)',
+'啟用 Klipper 巨集連結':'Enable Klipper Macro Link',
+'供料器名稱':'Feeder Name',
 '壓力測試噴頭溫度 (C)':'Pressure test nozzle temperature (C)','%P 回抽時同步倒轉（非列印中）':'Follow %P retractions (not while printing)',
 '%P 退料時放開齒輪（M117 PBF:FREE）':'Release the gear when %P unloads (M117 PBF:FREE)','放開齒輪逾時 (秒)':'Release timeout (s)',
 '沒有訊號時靠回抽長度判斷':'Without a marker, detect unloads by retraction length','判定為退料的回抽長度 (mm)':'Retraction that counts as an unload (mm)',
@@ -287,7 +291,7 @@ const NAMES=L({"NO POWER":"馬達沒有電源（24V？）","EMPTY":"無料","INS
 "PRELOAD":"Preloading","STAGED":"Staged (buffer paused, tube can be swapped)","LOADING":"Loading","READY":"Ready (buffer on)","FEEDING":"Topping up","STANDBY":"Standby (gear released)",
 "RUNOUT":"Runout: %P takes over","UNLOADING":"Unloading","UNLOADED":"Unloaded","STUCK!":"Jam!","ERROR":"Error",
 "FOLLOW":"Following %P","FREE":"Gear released (printer pulls)"});
-const K1NAMES=L({"printing":"列印中","paused":"暫停","standby":"閒置","complete":"完成","cancelled":"已取消","error":"錯誤","off":"未啟用","not connected":"未連線","unauthorized":"被拒絕（要 API key）"},
+const K1NAMES=L({"printing":"列印中","paused":"暫停","standby":"閒置","complete":"完成","cancelled":"已取消","error":"錯誤","off":"未啟用","not connected":"未連線","feeder not selected":"供料器未選取","unauthorized":"被拒絕（要 API key）"},
 {"printing":"printing","paused":"paused","standby":"idle","complete":"complete","cancelled":"cancelled","error":"error","off":"off","not connected":"not connected","unauthorized":"refused (needs API key)"});
 async function get(p){const r=await fetch(p,{cache:'no-store'});return r.json()}
 async function post(p,b){const r=await fetch(p,{method:'POST',body:new URLSearchParams(b)});const data=await r.json();
@@ -311,14 +315,15 @@ async function refresh(){
     }
     pill('#s_buf',s.buf_full,L('緩衝：','Buffer: ')+(s.buf_rest?L('原位','home'):L('撐開','out'))+(s.buf_full?L('・有存料',' · stocked'):L('・空',' · empty')));
     pill('#s_drv',s.driver,s.driver?L('馬達電源24V','Motor 24V'):L('馬達電源24V：沒電','Motor 24V: off'));
-    const k1=K1NAMES[s.k1]||s.k1;pill('#s_k1',s.k1!=='not connected'&&s.k1!=='off',PN+L('：',': ')+k1+(s.k1_toolhead?L('・感測器有料',' · sensor sees filament'):''));
+    const k1=K1NAMES[s.k1]||s.k1;pill('#s_k1',s.k1!=='not connected'&&s.k1!=='off'&&s.k1!=='feeder not selected',PN+L('：',': ')+k1+(s.k1_toolhead?L('・感測器有料',' · sensor sees filament'):''));
     const sk=JSON.stringify(s.sensors||{});
     if(sk!==sensorsKey&&document.activeElement!==$('#cfg').sensor){sensorsKey=sk;sensors=s.sensors||{};fillSensors()}
     const fb=$('#freebtn');fb.textContent=s.free?L('夾住齒輪','Grip gear'):L('放開齒輪','Release gear');fb.dataset.cmd=s.free?'grip':'free';
-    fb.className=s.free?'orange':'';fb.disabled=!s.free&&!s.can_free;
-    document.querySelectorAll('.lockable').forEach(b=>b.disabled=!!s.locked);
+    fb.className=s.free?'orange':'';fb.disabled=!!s.macro_link_motion_locked||(!s.free&&!s.can_free);
+    document.querySelectorAll('.lockable').forEach(b=>b.disabled=!!s.macro_link_motion_locked||!!s.locked);
     showTests(s);
-    $('#lockmsg').textContent=P(s.lock_offline?L('%P 連線中斷（最後狀態：列印中）：進退料維持鎖定，%P 回報沒在列印才解鎖（停止仍可使用）',
+    $('#lockmsg').textContent=P(s.macro_link_motion_locked?L('Klipper 尚未選取本機：進退料已鎖定（停止仍可使用）','Klipper has not selected this feeder. Motion controls are locked. Stop still works.')
+      :s.lock_offline?L('%P 連線中斷（最後狀態：列印中）：進退料維持鎖定，%P 回報沒在列印才解鎖（停止仍可使用）',
         '%P link lost (last state: printing): moves stay locked until %P reports it is not printing (Stop still works)')
       :s.locked?L('%P 列印中：進退料操作已鎖定（停止仍可使用）','%P is printing: feed and retract are locked (Stop still works)'):'');
     const sep=L('・',' · ');
@@ -492,6 +497,8 @@ stop_unload_at_in2:'Experimental filament capture: stop the feeder motor immedia
 feed_distance_from_hub_main:'If Hub Main starts empty and detects filament before the feed finishes, reset the distance counter once and feed the requested distance from there. If Hub Main starts occupied, never triggers, or the hub is unavailable, use the original distance. The extruder stop still applies.',
 stop_unload_at_hub_main:'Arms only if the hub is detected and Hub Main sees filament at the start of the unload. When Hub Main clears, retract the extra distance below, then stop. With Stop at IN2 also armed, IN2 clearing before or together with Hub Main stops the motor with an error. Once Hub Main has cleared, IN2 can end the extra retraction early.',
 hub_main_unload_extra_mm:'Maximum extra retraction after Hub Main clears (0–1000 mm, default 80 mm). Set 0 to halt immediately. For a distance unload, the requested retract distance still applies. An armed IN2 stop can end this extra move early.',
+macro_link_enabled:'Send this feeder’s address, action state, and sensor readings through <code>PBF_SET</code>. Klipper must select this feeder before it can move filament or send printer commands. Requires the Moonraker printer link.',
+macro_link_name:'Use a unique name for each feeder on this printer. For example, <code>primary</code> uses <code>primary_sensors</code> and <code>primary_info</code> in <code>_PBF_STATUS</code>. The default is <code>pbf</code>.',
 free_on_unload:'When the unload G-code sends <code>M117 PBF:FREE</code>, the motor is switched off and the gear spins freely, so %P pulls the filament out for tip forming; a bare <code>M117</code> at the end of the G-code grips again. Without that line in the unload G-code this never happens.',
 free_on_retract:'Fallback when there is no M117 marker (an unload from the %P touch screen, for example): while %P is not printing and its retractions add up to more than the length below, it counts as an unload and the gear is released. PAUSE retracts only about 3 mm, so it does not trigger this.'}:{
 pressure:'輔助進料時推料的馬達電流（L1＝250mA，每級加 50mA）。太低推不開緩衝活動件，會誤報卡料；太高只是馬達比較熱。建議用「壓力測試」決定。改了<b>立即套用</b>。',
@@ -511,6 +518,8 @@ stop_unload_at_in2:'實驗性保留耗材：退料時 IN2 變成無料就立刻�
 feed_distance_from_hub_main:'開始進料時 Hub Main 無料，且在進料完成前偵測到料，就將距離計數歸零一次，從該處重新送出設定距離。開始時已有料、未觸發，或未偵測到集線器時，使用原本的距離。擠出機感測器仍可停止進料。',
 stop_unload_at_hub_main:'只有開始退料時偵測到集線器，且 Hub Main 有料才啟用。Hub Main 變成無料後，再退下方設定的距離。若 IN2 停止功能也已啟用，IN2 比 Hub Main 先變無料或同時變無料會停機報錯。Hub Main 已變無料後，IN2 可提前停止額外退料。',
 hub_main_unload_extra_mm:'Hub Main 變成無料後最多再退的距離（0–1000 mm，預設 80 mm）。設為 0 立即停止。距離退料仍受設定距離限制。已啟用的 IN2 停止功能可提前停止額外退料。',
+macro_link_enabled:'透過 <code>PBF_SET</code> 回報供料器的位址、動作狀態和感測器讀數。Klipper 必須選取本機，才能移動耗材或傳送印表機指令。須啟用 Moonraker 印表機連線。',
+macro_link_name:'同一台印表機上的每台供料器請使用不同名稱。例如 <code>primary</code> 使用 <code>_PBF_STATUS</code> 的 <code>primary_sensors</code> 和 <code>primary_info</code>。預設為 <code>pbf</code>。',
 free_on_unload:'退料 G-code 送出 <code>M117 PBF:FREE</code> 時，馬達斷電讓齒輪空轉，%P 自己把料抽出來做尖端成形；G-code 結尾送 <code>M117</code> 清掉就夾回來。退料 G-code 裡沒有這行就不會觸發。',
 free_on_retract:'沒有 M117 訊號時（例如用 %P 觸控螢幕退料）的備援：%P 沒在列印、累計回抽超過下面設定的長度，就當成退料並放開齒輪。PAUSE 只回抽約 3mm，不會誤觸發。'};
 {const box=document.createElement('div');box.className='help';box.id='helpbox';let open=null;

@@ -90,6 +90,7 @@ The full checklist, tools and flashing steps are in
 | [`docs/en/installation.md`](docs/en/installation.md) | [`docs/安裝說明.md`](docs/安裝說明.md) | Installation: tools, backup, flashing, printer checklist, troubleshooting |
 | [`docs/en/user-guide.md`](docs/en/user-guide.md) | [`docs/使用說明.md`](docs/使用說明.md) | User guide: keys, screen, states, web page, settings |
 | [`docs/en/tip-forming-generic.md`](docs/en/tip-forming-generic.md) | [`docs/tip-forming-generic.md`](docs/tip-forming-generic.md) | Unload/load G-code templates for any Klipper printer (how to use `M117 PBF:…`) |
+| [`docs/en/bff-macro-link.md`](docs/en/bff-macro-link.md) | | Per-feeder sensor reporting through Klipper macros |
 | [`docs/en/tip-forming.md`](docs/en/tip-forming.md) | [`docs/tip-forming.md`](docs/tip-forming.md) | The same, as tested on a Creality K1 Max |
 
 ## Building from source

@@ -455,6 +455,7 @@ void enter(State s, const String &msg = "") {
   }
   if (s != State::kReady) relaxing = false;  // whatever comes next owns the motor
   state = s;
+  moonraker::reportActionState(stateName(s));
   state_since = millis();
   message = msg;
   grip_after_free = false;  // exitFree sets it again after its own enter()
@@ -2829,6 +2830,10 @@ void stopWebHold(const char *why) {
 
 // Manual moves are refused while an alarm, calibration or missing driver needs attention.
 bool refusedWhileLocked(const char *what) {
+  if (!moonraker::automationAllowed()) {
+    logf("%s refused: feeder not selected in Klipper", what);
+    return true;
+  }
   if (!locked()) return false;
   logf("%s refused: %s", what, lockReason().c_str());
   message = lockText();
@@ -2838,6 +2843,18 @@ bool refusedWhileLocked(const char *what) {
 bool busyForManual() {
   return state == State::kStuck || state == State::kError || testActive() ||
          state == State::kNoDriver;
+}
+
+bool suspendUnselected(const moonraker::Snapshot &selection) {
+  if (moonraker::automationAllowed(selection)) return false;
+  if (actionRunning() || state == State::kFeeding || web_hold || jogging) {
+    motor::halt();
+    stopAction("feeder not selected in Klipper");
+  }
+  up_click_pending = up_stop_press = up_click_stopped = back_click_pending = false;
+  while (io::nextKey() != io::KeyEvent::kNone) {}
+  if (!motor::isMoving()) moonraker::acknowledgeIdle(selection.selection_generation);
+  return true;
 }
 
 }  // namespace
@@ -2850,6 +2867,7 @@ void begin() {
 
 void update() {
   const io::Sensors s = io::sensors();
+  moonraker::reportSensors(s.in1, s.in2, io::hubState(), bufferFull(s), motor::driverOk());
   uint32_t now = millis();
   {  // lifetime counters (kept in flash, see stats.cpp)
     static float last_pos = 0;
@@ -2884,17 +2902,21 @@ void update() {
     settle();
   }
 
-  handleKeys();
-  serviceClicks();
-  if ((int32_t)(millis() - web_hold_deadline) > 0) {
-    web_hold_refused = false;  // the refused press has ended (or its release was lost)
-    if (web_hold) stopWebHold("no keep-alive");
+  const bool macro_link = cfg().macro_link_enabled;
+  const auto selection = macro_link ? moonraker::snapshot() : moonraker::Snapshot();
+  if (!suspendUnselected(selection)) {
+    handleKeys();
+    serviceClicks();
+    if ((int32_t)(millis() - web_hold_deadline) > 0) {
+      web_hold_refused = false;  // the refused press has ended (or its release was lost)
+      if (web_hold) stopWebHold("no keep-alive");
+    }
+    freeTick(now);
+    if (!ui::menuActive()) runState(s, now);
+    nofeedTick();
+    ptestTick(now);
+    btestTick(now);
   }
-  freeTick(now);
-  if (!ui::menuActive()) runState(s, now);
-  nofeedTick();
-  ptestTick(now);
-  btestTick(now);
   flushBufferSummary(now);
   releaseIfIdle(now);
   prev = s;
@@ -2903,6 +2925,7 @@ void update() {
 }
 
 void cmdFree(bool on) {
+  if (!moonraker::automationAllowed()) return;
   if (on) {
     if (state == State::kFree) return;
     if (refusedWhileLocked("release the gear")) return;
@@ -2963,6 +2986,7 @@ void cmdUnloadDistance(float mm) {
 }
 
 void cmdHold(bool feed) {
+  if (!moonraker::automationAllowed()) return;
   web_hold_deadline = millis() + kWebHoldTimeoutMs;
   if (web_hold || web_hold_refused) return;  // keep-alive of an accepted or refused press
   last_wake_ms = millis();
@@ -3030,7 +3054,7 @@ void setVerbose(bool on) { verbose = on; }
 // standby.
 void wakeScreen() {
   last_wake_ms = millis();
-  if (state == State::kStandby) exitStandby("web action");
+  if (state == State::kStandby && moonraker::automationAllowed()) exitStandby("web action");
 }
 
 void printStatus(Print &out) {
@@ -3106,6 +3130,8 @@ void appendStatusJson(String &out) {
   out += ",\"k1_toolhead_sensor\":" + String(k1.ext_sensor_present ? 1 : 0);
   out += ",\"sensors\":" + moonraker::sensorsJson();
   out += ",\"locked\":" + String(locked() ? 1 : 0);
+  out += ",\"macro_link_motion_locked\":";
+  out += moonraker::automationAllowed(k1) ? "false" : "true";
   out += ",\"lock_offline\":" + String(locked() && !k1.fresh ? 1 : 0);
   out += ",\"k1_pbf_macro\":" + String(k1.pbf_macro ? 1 : 0);
   out += ",\"k1_pbf_display\":" + String(k1.pbf_display ? 1 : 0);

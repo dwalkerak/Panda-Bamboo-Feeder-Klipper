@@ -36,7 +36,7 @@ def functions(file, signatures):
 with tempfile.TemporaryDirectory(prefix="pbf-regressions-") as directory:
     build = Path(directory)
     settings = functions("settings.cpp", [
-        "template <typename T>\nT clampValue", "void sanitize(Settings &s)",
+        "template <typename T>\nT clampValue", "bool assignFeederName(", "void sanitize(Settings &s)",
         "template <typename T>\nbool assignInteger", "bool assignSteps(",
         "bool applyValue(", "bool validate(", "bool set(",
     ])
@@ -51,10 +51,12 @@ with tempfile.TemporaryDirectory(prefix="pbf-regressions-") as directory:
         "bool actionRunning()", "void stopAction(", "bool filamentAtPrinter()",
         "void upClick()", "void backSingleClick()", "void backDoubleClick()",
         "void stageByUpDoubleClick()", "void handleKey(", "void serviceClicks()",
-        "bool maybeStartFollowing()", "void handleKeys()",
+        "bool maybeStartFollowing()", "void handleKeys()", "bool suspendUnselected(",
     ])
     (build / "settings_under_test.inc").write_text(settings, encoding="utf-8")
     (build / "feeder_under_test.inc").write_text(feeder, encoding="utf-8")
+    (build / "moonraker_under_test.inc").write_text(
+        functions("moonraker.cpp", ["bool automationAllowed(const Snapshot &s)"]), encoding="utf-8")
     (build / "net_under_test.inc").write_text(
         functions("net.cpp", ["void handleSettingsPost()"]), encoding="utf-8")
     (build / "ui_under_test.inc").write_text(

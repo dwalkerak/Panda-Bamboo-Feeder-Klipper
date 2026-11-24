@@ -4,6 +4,7 @@
 #include <HTTPClient.h>
 #include <WiFi.h>
 
+#include <atomic>
 #include <vector>
 
 #include "logbuf.h"
@@ -16,6 +17,8 @@ constexpr uint32_t kPollMs = 200;
 constexpr uint32_t kStaleMs = 3000;
 constexpr uint32_t kHttpTimeoutMs = 1500;
 constexpr uint32_t kGcodeTimeoutMs = 15000;  // PAUSE waits for the moves to finish
+constexpr uint32_t kStatusTimeoutMs = 400;
+constexpr uint32_t kStatusRetryMs = 2000;
 constexpr size_t kGcodeLen = 200;
 constexpr const char *kQuery =
     "/printer/objects/query?print_stats=state,filament_used&webhooks=state"
@@ -27,6 +30,8 @@ constexpr const char *kPbfQuery = "&gcode_macro%20PBF=mode";
 constexpr const char *kDisplayQuery = "&display_status=message";
 constexpr const char *kObjectList = "/printer/objects/list";
 constexpr uint32_t kProbeMs = 60000;  // re-check this often while something is missing
+constexpr uint32_t kMacroProbeMs = 5000;
+constexpr const char *kMacroStatusObject = "gcode_macro _PBF_STATUS";
 constexpr const char *kMarker = "PBF:";
 // Printers name their sensors freely, so the list of what exists comes from the printer, and the
 // setting (or a guess, see pickSensor) picks one. Only switch sensors: a filament_motion_sensor
@@ -37,7 +42,45 @@ constexpr const char *kSensorTypes[] = {"filament_switch_sensor "};
 struct GcodeItem {
   char script[kGcodeLen];
   bool quiet;
+  uint32_t selection_generation;
 };
+
+enum SensorBit : uint32_t {
+  kSampled = 1 << 0,
+  kInlet = 1 << 1,
+  kGear = 1 << 2,
+  kHubAvailable = 1 << 3,
+  kHub = 1 << 4,
+  kExt = 1 << 5,
+  kBuffer = 1 << 6,
+  kMotor = 1 << 7,
+};
+
+struct SensorField {
+  const char *name;
+  SensorBit bit;
+  bool needs_hub;
+};
+
+constexpr SensorField kSensorFields[] = {
+    {"inlet", kInlet, false}, {"gear", kGear, false}, {"hub", kHub, true},
+    {"ext", kExt, true}, {"buffer", kBuffer, false}, {"motor", kMotor, false},
+};
+
+std::atomic<uint32_t> reported_sensors{0};
+std::atomic<const char *> reported_action_state{nullptr};
+std::atomic<uint32_t> idle_generation{0};
+bool macro_link_present = false;
+uint32_t macro_probe_ms = 0;
+String sensor_variable;
+String info_variable;
+
+struct TelemetryPost {
+  uint32_t last_ms = 0;
+  bool failed = false;
+};
+TelemetryPost sensor_post;
+TelemetryPost info_post;
 
 SemaphoreHandle_t lock = nullptr;
 QueueHandle_t gcode_queue = nullptr;
@@ -54,7 +97,7 @@ String extra_query;           // task only: the parts of the query that are safe
 String sensors_json = "{\"found\":[],\"active\":\"\"}";  // guarded by lock
 Link link_cfg;                // task only: copied from the settings once per loop
 uint8_t poll_fails = 0;
-volatile int gcode_pending = 0;  // queued + in flight
+std::atomic<int> gcode_pending{0};  // queued + in flight
 
 PrintState parseState(const char *s) {
   if (!s) return PrintState::kUnknown;
@@ -243,8 +286,8 @@ uint8_t markerMode(const char *msg) {
   return 0;
 }
 
-bool poll(HTTPClient &http) {
-  if (!openRequest(http, String(kQuery) + extra_query, kHttpTimeoutMs)) return false;
+bool queryStatus(HTTPClient &http, const String &query, JsonDocument &doc) {
+  if (!openRequest(http, query, kHttpTimeoutMs)) return false;
   int code = http.GET();
   noteHttpCode(code);
   if (code != 200) {
@@ -252,20 +295,25 @@ bool poll(HTTPClient &http) {
     return false;
   }
   auth_code = 0;
-  JsonDocument doc;
   DeserializationError err = deserializeJson(doc, http.getString());
   http.end();
-  if (err) return false;
-  JsonObject st = doc["result"]["status"];
+  return !err && doc["result"]["status"].is<JsonObject>();
+}
+
+bool poll(HTTPClient &http, bool require_selection) {
+  JsonDocument doc;
+  if (!queryStatus(http, String(kQuery) + extra_query, doc)) return false;
+  JsonObjectConst st = doc["result"]["status"];
   Snapshot snap;
   snap.fresh = true;
   snap.klippy_ready = strcmp(st["webhooks"]["state"] | "", "ready") == 0;
+  if (require_selection && !snap.klippy_ready) return false;
   snap.print_state = parseState(st["print_stats"]["state"] | "");
   snap.filament_used = st["print_stats"]["filament_used"] | 0.0f;
   snap.extruder_velocity = st["motion_report"]["live_extruder_velocity"] | 0.0f;
   snap.extruder_pos = st["motion_report"]["live_position"][3] | 0.0f;
   if (sensor_obj.length()) {
-    JsonVariant sensor = st[sensor_obj]["filament_detected"];
+    JsonVariantConst sensor = st[sensor_obj]["filament_detected"];
     snap.ext_sensor_present = !sensor.isNull();
     snap.ext_sensor = sensor | false;
   }
@@ -285,6 +333,8 @@ bool poll(HTTPClient &http) {
   snap.pbf_mode = marker_mode ? marker_mode : macro_mode;
   xSemaphoreTake(lock, portMAX_DELAY);
   PrintState before = shared.print_state;
+  snap.selection_generation = shared.selection_generation;
+  snap.selection_ready = require_selection;
   shared = snap;
   last_ok_ms = millis();
   xSemaphoreGive(lock);
@@ -295,8 +345,8 @@ bool poll(HTTPClient &http) {
   return true;
 }
 
-void postGcode(HTTPClient &http, const char *script, bool quiet) {
-  if (!openRequest(http, "/printer/gcode/script", kGcodeTimeoutMs)) return;
+int postGcode(HTTPClient &http, const char *script, uint32_t timeout_ms) {
+  if (!openRequest(http, "/printer/gcode/script", timeout_ms)) return 0;
   http.addHeader("Content-Type", "application/json");
   JsonDocument body;
   body["script"] = script;
@@ -304,22 +354,203 @@ void postGcode(HTTPClient &http, const char *script, bool quiet) {
   serializeJson(body, payload);
   int code = http.POST(payload);
   http.end();
-  if (!quiet || code != 200) logbuf::logf("%s: sent \"%s\" -> HTTP %d", pname(), script, code);
+  return code;
+}
+
+bool sensorsMatch(JsonObjectConst sensors, uint32_t sample) {
+  for (const SensorField &field : kSensorFields) {
+    const JsonVariantConst value = sensors[field.name];
+    if (field.needs_hub && !(sample & kHubAvailable)) {
+      if (!value.is<JsonVariantConst>() || !value.isNull()) return false;
+    } else if (!value.is<bool>() || value.as<bool>() != bool(sample & field.bit)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+String sensorStatusScript(const String &name, uint32_t sample) {
+  String script = "PBF_SET NAME=" + name + " VARIABLE=sensors VALUE=\"{";
+  bool first = true;
+  for (const SensorField &field : kSensorFields) {
+    if (!first) script += ',';
+    first = false;
+    script += '\'';
+    script += field.name;
+    script += "':";
+    if (field.needs_hub && !(sample & kHubAvailable)) {
+      script += "None";
+    } else {
+      script += sample & field.bit ? "True" : "False";
+    }
+  }
+  script += "}\"";
+  return script;
+}
+
+String infoStatusScript(const String &name, const String &address, const char *state, bool active) {
+  return "PBF_SET NAME=" + name + " VARIABLE=info VALUE=\"{'address':'" + address +
+         "','state':'" + state + "','active':" + (active ? "True" : "False") + "}\"";
+}
+
+void postTelemetry(HTTPClient &http, TelemetryPost &post, const char *field, const String &script) {
+  const uint32_t interval = post.failed ? kStatusRetryMs : kPollMs;
+  if (millis() - post.last_ms < interval) return;
+  const int code = postGcode(http, script.c_str(), kStatusTimeoutMs);
+  post.last_ms = millis();
+  if (code != 200 && !post.failed) {
+    logbuf::logf("%s: PBF_SET %s update for %s failed (HTTP %d)", pname(),
+                 field, link_cfg.macro_link_name.c_str(), code);
+  }
+  post.failed = code != 200;
+}
+
+void postSensorStatus(HTTPClient &http, JsonObjectConst sensors) {
+  const uint32_t sample = reported_sensors.load(std::memory_order_relaxed);
+  if (!(sample & kSampled) || sensors.isNull() || sensorsMatch(sensors, sample)) return;
+  postTelemetry(http, sensor_post, "sensors", sensorStatusScript(link_cfg.macro_link_name, sample));
+}
+
+void postInfoStatus(HTTPClient &http, JsonObjectConst info, bool active) {
+  const char *state = reported_action_state.load(std::memory_order_relaxed);
+  const IPAddress ip = WiFi.localIP();
+  if (!state || ip == IPAddress(0, 0, 0, 0)) return;
+  const String address = ip.toString();
+  const JsonVariantConst acknowledged = info["active"];
+  if (address == (info["address"] | "") && !strcmp(state, info["state"] | "") &&
+      acknowledged.is<bool>() && acknowledged.as<bool>() == active) return;
+  postTelemetry(http, info_post, "info",
+                infoStatusScript(link_cfg.macro_link_name, address, state, active));
+}
+
+void revokeSelection(bool reset = false) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if (shared.selection_ready || reset) {
+    uint32_t generation = shared.selection_generation + 1;
+    shared = Snapshot();
+    shared.selection_generation = generation;
+    last_ok_ms = 0;
+  }
+  xSemaphoreGive(lock);
+}
+
+void discardGcode() {
+  GcodeItem item;
+  while (xQueueReceive(gcode_queue, &item, 0) == pdTRUE) gcode_pending--;
+}
+
+bool discoverMacroLink(HTTPClient &http) {
+  if (macro_link_present) return true;
+  if (millis() - macro_probe_ms < kMacroProbeMs) return false;
+  macro_probe_ms = millis();
+  if (!openRequest(http, kObjectList, kHttpTimeoutMs)) return false;
+  const int code = http.GET();
+  noteHttpCode(code);
+  const String body = code == 200 ? http.getString() : String();
+  http.end();
+  macro_link_present = body.indexOf("\"gcode_macro PBF_SET\"") >= 0 &&
+                       body.indexOf("\"gcode_macro _PBF_STATUS\"") >= 0;
+  return macro_link_present;
+}
+
+bool pollMacroLink(HTTPClient &http, JsonDocument &doc) {
+  if (!discoverMacroLink(http)) return false;
+  const String query = "/printer/objects/query?webhooks=state&gcode_macro%20_PBF_STATUS=selected," +
+                       sensor_variable + "," + info_variable;
+  if (queryStatus(http, query, doc)) {
+    return strcmp(doc["result"]["status"]["webhooks"]["state"] | "", "ready") == 0;
+  }
+  macro_link_present = false;
+  return false;
+}
+
+void sendQueuedGcode(HTTPClient &http, bool one_only) {
+  GcodeItem item;
+  while (xQueueReceive(gcode_queue, &item, 0) == pdTRUE) {
+    if (one_only && item.selection_generation != snapshot().selection_generation) {
+      gcode_pending--;
+      continue;
+    }
+    int code = postGcode(http, item.script, kGcodeTimeoutMs);
+    if (!item.quiet || code != 200) {
+      logbuf::logf("%s: sent \"%s\" -> HTTP %d", pname(), item.script, code);
+    }
+    gcode_pending--;
+    if (one_only) break;  // re-check selection between commands
+  }
 }
 
 void task(void *) {
   HTTPClient http;
   http.setReuse(true);
+  HTTPClient status_http;
+  status_http.setConnectTimeout(kStatusTimeoutMs);
   for (;;) {
-    link_cfg = settings::link();
+    Link cfg = settings::link();
+    const bool printer_changed = cfg.host != link_cfg.host || cfg.port != link_cfg.port;
+    if (printer_changed) {
+      macro_present = display_present = false;
+      sensor_obj = "";
+      extra_query = "";
+    }
+    if (printer_changed || cfg.macro_link_name != link_cfg.macro_link_name) {
+      if (!cfg.macro_link_name.isEmpty() || !link_cfg.macro_link_name.isEmpty()) {
+        revokeSelection(true);
+        discardGcode();
+      }
+      probed = false;
+      macro_link_present = false;
+      macro_probe_ms = millis() - kMacroProbeMs;
+      sensor_variable = cfg.macro_link_name + "_sensors";
+      info_variable = cfg.macro_link_name + "_info";
+      sensor_post = TelemetryPost();
+      info_post = TelemetryPost();
+      sensor_post.last_ms = info_post.last_ms = millis() - kPollMs;
+    }
+    link_cfg = std::move(cfg);
+    const bool macro_link = !link_cfg.macro_link_name.isEmpty();
     if (!link_cfg.enabled || link_cfg.host.isEmpty() || WiFi.status() != WL_CONNECTED) {
+      if (macro_link) {
+        revokeSelection();
+        discardGcode();
+      }
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
-    GcodeItem item;
-    while (xQueueReceive(gcode_queue, &item, 0) == pdTRUE) {
-      postGcode(http, item.script, item.quiet);
-      if (gcode_pending > 0) gcode_pending--;
+    if (macro_link) {
+      const Snapshot previous = snapshot();
+      if (previous.selection_ready && !previous.fresh) {
+        revokeSelection();
+        discardGcode();
+      }
+      JsonDocument doc;
+      const bool linked = pollMacroLink(http, doc);
+      const JsonObjectConst status = doc["result"]["status"][kMacroStatusObject];
+      const JsonObjectConst sensors = status[sensor_variable];
+      const JsonObjectConst info = status[info_variable];
+      const JsonVariantConst active = info["active"];
+      const bool configured = linked && !sensors.isNull() && !info.isNull();
+      const bool selected = configured && link_cfg.macro_link_name == (status["selected"] | "");
+      const bool active_confirmed = active.is<bool>() && active.as<bool>();
+      if (!selected || !active_confirmed) {
+        revokeSelection();
+        discardGcode();
+      }
+      if (configured) {
+        // Claim active before allowing motion. Report idle only after the feeder loop
+        // has applied the current revocation and stopped the motor.
+        if (selected || idle_generation.load() == snapshot().selection_generation) {
+          postInfoStatus(status_http, info, selected);
+        }
+        postSensorStatus(status_http, sensors);
+      }
+      if (!selected || !active_confirmed) {
+        probed = false;  // legacy object discovery resumes only when selected
+        vTaskDelay(pdMS_TO_TICKS(kPollMs));
+        continue;
+      }
+    } else {
+      sendQueuedGcode(http, false);
     }
 
     bool missing = !(macro_present && display_present) ||
@@ -328,7 +559,14 @@ void task(void *) {
         (missing && millis() - probe_ms > kProbeMs)) {
       probeObjects(http);
     }
-    bool ok = poll(http);
+    bool ok = poll(http, macro_link);
+    if (macro_link) {
+      if (ok) sendQueuedGcode(http, true);
+      else {
+        revokeSelection();
+        discardGcode();
+      }
+    }
     // A query naming a macro the printer no longer has fails outright, which would take the
     // whole link down. Two failures in a row: drop back to the plain query and look again.
     if (ok) {
@@ -373,12 +611,42 @@ bool isPrinting() {
   return s.fresh && s.print_state == PrintState::kPrinting;
 }
 
+bool automationAllowed() {
+  return !settings::get().macro_link_enabled || automationAllowed(snapshot());
+}
+
+bool automationAllowed(const Snapshot &s) {
+  const Settings &cfg = settings::get();
+  return !cfg.macro_link_enabled || (cfg.k1_enabled && s.selection_ready && s.fresh);
+}
+
+void acknowledgeIdle(uint32_t generation) { idle_generation.store(generation); }
+
+void reportSensors(bool inlet, bool gear, hub::State hub_state, bool buffer_full, bool motor_ok) {
+  uint32_t sample = kSampled;
+  if (inlet) sample |= kInlet;
+  if (gear) sample |= kGear;
+  if (hub_state != hub::State::kUnavailable) sample |= kHubAvailable;
+  if (hub::mainPresent(hub_state)) sample |= kHub;
+  if (hub::externalPresent(hub_state)) sample |= kExt;
+  if (buffer_full) sample |= kBuffer;
+  if (motor_ok) sample |= kMotor;
+  reported_sensors.store(sample, std::memory_order_relaxed);
+}
+
+void reportActionState(const char *state) {
+  reported_action_state.store(state, std::memory_order_relaxed);
+}
+
 void sendGcode(const char *script, bool quiet) {
   if (!gcode_queue || !settings::get().k1_enabled) return;
+  const Snapshot s = snapshot();
+  if (!automationAllowed(s)) return;
   GcodeItem item;
   strncpy(item.script, script, kGcodeLen - 1);
   item.script[kGcodeLen - 1] = '\0';
   item.quiet = quiet;
+  item.selection_generation = s.selection_generation;
   gcode_pending++;
   if (xQueueSend(gcode_queue, &item, 0) != pdTRUE) {
     gcode_pending--;
@@ -417,6 +685,9 @@ String statusText() {
   const Settings &cfg = settings::get();
   if (!cfg.k1_enabled) return "off";
   Snapshot s = snapshot();
+  if (!automationAllowed(s)) {
+    return auth_code ? "unauthorized" : "feeder not selected";
+  }
   if (!s.fresh) return auth_code ? "unauthorized" : "not connected";
   return String(printStateName(s.print_state)) + (s.klippy_ready ? "" : " (klippy not ready)");
 }
