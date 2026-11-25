@@ -103,13 +103,12 @@ void drawCheck(int x, int baseline, bool on) {
   if (on) oled.drawBox(x + 2, baseline - 5, 3, 3);
 }
 
-void drawSensors(int y) {
+void drawSensors(int y, hub::State hub_state) {
   const io::Sensors &s = io::sensors();
   oled.drawStr(0, y, "IN1");
   drawCheck(17, y, s.in1);
   oled.drawStr(28, y, "IN2");
   drawCheck(45, y, s.in2);
-  const auto hub_state = io::hubState();
   if (hub_state != hub::State::kUnavailable) {
     oled.drawStr(57, y, "Hub");
     drawCheck(74, y, hub::mainPresent(hub_state));
@@ -150,7 +149,7 @@ void drawMain(const MainScreen &screen) {
   snprintf(line, sizeof(line), "L%u %umA %s", s.pressure_level, hw::pressureLevelToMa(s.pressure_level),
            link.c_str());
   oled.drawStr(0, 36, line);
-  drawSensors(47);
+  drawSensors(47, screen.hub_state);
   oled.drawHLine(0, 51, 128);
   String hint = screen.ip_in_hint ? net::shortStatus() + " " + screen.hint : screen.hint;
   oled.drawStr(0, 61, hint.c_str());

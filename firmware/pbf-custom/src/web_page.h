@@ -307,7 +307,7 @@ async function refresh(){
     $('#fw').textContent='v'+s.fw;
     pill('#s_in1',s.in1,s.in1?L('入料口：有料','Inlet: filament'):L('入料口：無料','Inlet: empty'));
     pill('#s_in2',s.in2,s.in2?L('齒輪：已咬料','Gear: gripped'):L('齒輪：無料','Gear: empty'));
-    const hub=s.hub_connected===false?null:s.hub;
+    const hub=s.hub;
     for(const [id,label,sensor] of [['#s_hub_main','Hub','main'],['#s_hub_ext','Ext','ext']]){
       $(id).hidden=!hub;
       const on=!!hub?.[sensor];
@@ -322,7 +322,7 @@ async function refresh(){
     fb.className=s.free?'orange':'';fb.disabled=!!s.macro_link_motion_locked||(!s.free&&!s.can_free);
     document.querySelectorAll('.lockable').forEach(b=>b.disabled=!!s.macro_link_motion_locked||!!s.locked);
     showTests(s);
-    $('#lockmsg').textContent=P(s.macro_link_motion_locked?L('Klipper 尚未選取本機：進退料已鎖定（停止仍可使用）','Klipper has not selected this feeder. Motion controls are locked. Stop still works.')
+    $('#lockmsg').textContent=P(s.macro_link_motion_locked?L('Klipper 尚未選取本機：網頁進退料已鎖定（停止仍可使用）','Klipper has not selected this feeder. Web motion controls are locked. Stop still works.')
       :s.lock_offline?L('%P 連線中斷（最後狀態：列印中）：進退料維持鎖定，%P 回報沒在列印才解鎖（停止仍可使用）',
         '%P link lost (last state: printing): moves stay locked until %P reports it is not printing (Stop still works)')
       :s.locked?L('%P 列印中：進退料操作已鎖定（停止仍可使用）','%P is printing: feed and retract are locked (Stop still works)'):'');
@@ -494,10 +494,10 @@ nofeed_mm:'While printing, if %P extrudes this much and the feeder never tops up
 extruder_extra_mm:'With “Stop loading at the extruder” on, the feeder feeds this much more after the sensor sees the filament, and the load distance becomes a limit. About 10 mm when the sensor sits at the extruder; for a sensor far from it (next to the spool, say) enter that tube length.',
 lock_move_distance:'Unticked, a load that reaches the sensor recalibrates “Feed distance”, and full unloads learn their length. Ticked, only the two distances under Controls are used, and a full unload is limited by “Retract distance”. Tick it once the distances are right and should stay that way.',
 stop_unload_at_in2:'Experimental filament capture: stop the feeder motor immediately when IN2 changes to empty during an unload. Unticked keeps the original behaviour, which retracts 15 mm farther so the filament clears the gear completely.',
-feed_distance_from_hub_main:'If Hub Main starts empty and detects filament before the feed finishes, reset the distance counter once and feed the requested distance from there. If Hub Main starts occupied, never triggers, or the hub is unavailable, use the original distance. The extruder stop still applies.',
-stop_unload_at_hub_main:'Arms only if the hub is detected and Hub Main sees filament at the start of the unload. When Hub Main clears, retract the extra distance below, then stop. With Stop at IN2 also armed, IN2 clearing before or together with Hub Main stops the motor with an error. Once Hub Main has cleared, IN2 can end the extra retraction early.',
+feed_distance_from_hub_main:'If a local or fresh virtual Hub Main starts empty and detects filament before the feed finishes, reset the distance counter once and feed the requested distance from there. If Hub Main starts occupied, never triggers, or becomes unavailable before the trigger, use the original distance. The extruder stop still applies.',
+stop_unload_at_hub_main:'Arms if a local or fresh virtual Hub Main sees filament at the start of the unload. When Hub Main clears, retract the extra distance below, then stop. If the hub becomes unavailable before it clears, return to normal unload behavior. With Stop at IN2 also armed, IN2 clearing before or together with Hub Main stops the motor with an error. Once Hub Main has cleared, IN2 can end the extra retraction early.',
 hub_main_unload_extra_mm:'Maximum extra retraction after Hub Main clears (0–1000 mm, default 80 mm). Set 0 to halt immediately. For a distance unload, the requested retract distance still applies. An armed IN2 stop can end this extra move early.',
-macro_link_enabled:'Send this feeder’s address, action state, and sensor readings through <code>PBF_SET</code>. Klipper must select this feeder before it can move filament or send printer commands. Requires the Moonraker printer link.',
+macro_link_enabled:'Send this feeder’s address, action state, and sensor readings through <code>PBF_SET</code>. Selection enables printer-driven feeding, web motion controls, and printer commands. Insertion preload and the physical buttons work while unselected. Requires the Moonraker printer link.',
 macro_link_name:'Use a unique name for each feeder on this printer. For example, <code>primary</code> uses <code>primary_sensors</code> and <code>primary_info</code> in <code>_PBF_STATUS</code>. The default is <code>pbf</code>.',
 free_on_unload:'When the unload G-code sends <code>M117 PBF:FREE</code>, the motor is switched off and the gear spins freely, so %P pulls the filament out for tip forming; a bare <code>M117</code> at the end of the G-code grips again. Without that line in the unload G-code this never happens.',
 free_on_retract:'Fallback when there is no M117 marker (an unload from the %P touch screen, for example): while %P is not printing and its retractions add up to more than the length below, it counts as an unload and the gear is released. PAUSE retracts only about 3 mm, so it does not trigger this.'}:{
@@ -515,10 +515,10 @@ nofeed_mm:'列印中 %P 擠出了這麼多，喂竹器卻一次都沒輔助進�
 extruder_extra_mm:'「進料到擠出機自動停」開著時，感測器偵測到料後再送這麼多才停，原本的進料距離變成上限。感測器就在擠出機上時約 10mm；感測器離擠出機比較遠（例如裝在料架旁）就填那段管長。',
 lock_move_distance:'不勾時，進料碰到感測器會自動校準「距離進料」，完整退料也會學習退料長度。勾選後只用操作區填的兩個距離，「退到無料」的上限也直接用「距離退料」。距離量好、不想再被自動改寫時才勾。',
 stop_unload_at_in2:'實驗性保留耗材：退料時 IN2 變成無料就立刻停止馬達。不勾選時維持原本行為，繼續退 15mm，讓耗材完全退出齒輪。',
-feed_distance_from_hub_main:'開始進料時 Hub Main 無料，且在進料完成前偵測到料，就將距離計數歸零一次，從該處重新送出設定距離。開始時已有料、未觸發，或未偵測到集線器時，使用原本的距離。擠出機感測器仍可停止進料。',
-stop_unload_at_hub_main:'只有開始退料時偵測到集線器，且 Hub Main 有料才啟用。Hub Main 變成無料後，再退下方設定的距離。若 IN2 停止功能也已啟用，IN2 比 Hub Main 先變無料或同時變無料會停機報錯。Hub Main 已變無料後，IN2 可提前停止額外退料。',
+feed_distance_from_hub_main:'開始進料時，本機或仍有效的虛擬 Hub Main 若為無料，且在進料完成前偵測到料，就將距離計數歸零一次，從該處重新送出設定距離。開始時已有料、未觸發或觸發前讀值失效時，使用原本的距離。擠出機感測器仍可停止進料。',
+stop_unload_at_hub_main:'開始退料時，本機或仍有效的虛擬 Hub Main 必須有料才啟用。Hub Main 變成無料後，再退下方設定的距離。若變成無料前讀值失效，恢復一般退料。若 IN2 停止功能也已啟用，IN2 比 Hub Main 先變無料或同時變無料會停機報錯。Hub Main 已變無料後，IN2 可提前停止額外退料。',
 hub_main_unload_extra_mm:'Hub Main 變成無料後最多再退的距離（0–1000 mm，預設 80 mm）。設為 0 立即停止。距離退料仍受設定距離限制。已啟用的 IN2 停止功能可提前停止額外退料。',
-macro_link_enabled:'透過 <code>PBF_SET</code> 回報供料器的位址、動作狀態和感測器讀數。Klipper 必須選取本機，才能移動耗材或傳送印表機指令。須啟用 Moonraker 印表機連線。',
+macro_link_enabled:'透過 <code>PBF_SET</code> 回報供料器的位址、動作狀態和感測器讀數。Klipper 選取本機後，才會啟用印表機驅動的進料、網頁動作控制和印表機指令。未選取時仍可插料預送及使用實體按鍵。須啟用 Moonraker 印表機連線。',
 macro_link_name:'同一台印表機上的每台供料器請使用不同名稱。例如 <code>primary</code> 使用 <code>_PBF_STATUS</code> 的 <code>primary_sensors</code> 和 <code>primary_info</code>。預設為 <code>pbf</code>。',
 free_on_unload:'退料 G-code 送出 <code>M117 PBF:FREE</code> 時，馬達斷電讓齒輪空轉，%P 自己把料抽出來做尖端成形；G-code 結尾送 <code>M117</code> 清掉就夾回來。退料 G-code 裡沒有這行就不會觸發。',
 free_on_retract:'沒有 M117 訊號時（例如用 %P 觸控螢幕退料）的備援：%P 沒在列印、累計回抽超過下面設定的長度，就當成退料並放開齒輪。PAUSE 只回抽約 3mm，不會誤觸發。'};

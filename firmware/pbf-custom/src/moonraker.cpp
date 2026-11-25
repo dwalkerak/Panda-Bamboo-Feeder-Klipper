@@ -19,6 +19,7 @@ constexpr uint32_t kHttpTimeoutMs = 1500;
 constexpr uint32_t kGcodeTimeoutMs = 15000;  // PAUSE waits for the moves to finish
 constexpr uint32_t kStatusTimeoutMs = 400;
 constexpr uint32_t kStatusRetryMs = 2000;
+constexpr uint32_t kHubHeartbeatMs = 1000;
 constexpr size_t kGcodeLen = 200;
 constexpr const char *kQuery =
     "/printer/objects/query?print_stats=state,filament_used&webhooks=state"
@@ -85,6 +86,8 @@ TelemetryPost info_post;
 SemaphoreHandle_t lock = nullptr;
 QueueHandle_t gcode_queue = nullptr;
 Snapshot shared;              // guarded by lock
+hub::RemoteReading remote_hub; // guarded by lock
+String remote_hub_source;      // task only
 uint32_t last_ok_ms = 0;      // guarded by lock
 bool was_fresh = false;       // task only
 bool macro_present = false;   // task only: [gcode_macro PBF] is in the printer config
@@ -369,7 +372,7 @@ bool sensorsMatch(JsonObjectConst sensors, uint32_t sample) {
   return true;
 }
 
-String sensorStatusScript(const String &name, uint32_t sample) {
+String sensorStatusScript(const String &name, uint32_t sample, uint32_t now) {
   String script = "PBF_SET NAME=" + name + " VARIABLE=sensors VALUE=\"{";
   bool first = true;
   for (const SensorField &field : kSensorFields) {
@@ -384,6 +387,7 @@ String sensorStatusScript(const String &name, uint32_t sample) {
       script += sample & field.bit ? "True" : "False";
     }
   }
+  if (sample & kHubAvailable) script += ",'hub_sample':" + String(now);
   script += "}\"";
   return script;
 }
@@ -407,8 +411,11 @@ void postTelemetry(HTTPClient &http, TelemetryPost &post, const char *field, con
 
 void postSensorStatus(HTTPClient &http, JsonObjectConst sensors) {
   const uint32_t sample = reported_sensors.load(std::memory_order_relaxed);
-  if (!(sample & kSampled) || sensors.isNull() || sensorsMatch(sensors, sample)) return;
-  postTelemetry(http, sensor_post, "sensors", sensorStatusScript(link_cfg.macro_link_name, sample));
+  if (!(sample & kSampled) || sensors.isNull()) return;
+  const uint32_t now = millis();
+  const bool heartbeat_due = (sample & kHubAvailable) && now - sensor_post.last_ms >= kHubHeartbeatMs;
+  if (!heartbeat_due && sensorsMatch(sensors, sample)) return;
+  postTelemetry(http, sensor_post, "sensors", sensorStatusScript(link_cfg.macro_link_name, sample, now));
 }
 
 void postInfoStatus(HTTPClient &http, JsonObjectConst info, bool active) {
@@ -453,15 +460,37 @@ bool discoverMacroLink(HTTPClient &http) {
   return macro_link_present;
 }
 
-bool pollMacroLink(HTTPClient &http, JsonDocument &doc) {
+bool physicalHubConnected() {
+  return (reported_sensors.load(std::memory_order_relaxed) & kHubAvailable) != 0;
+}
+
+bool pollMacroLink(HTTPClient &http, JsonDocument &doc, bool read_remote_hub) {
   if (!discoverMacroLink(http)) return false;
-  const String query = "/printer/objects/query?webhooks=state&gcode_macro%20_PBF_STATUS=selected," +
-                       sensor_variable + "," + info_variable;
+  String query = "/printer/objects/query?webhooks=state&gcode_macro%20_PBF_STATUS=selected," +
+                 sensor_variable + "," + info_variable;
+  if (read_remote_hub) query += ",hub_sensors";
   if (queryStatus(http, query, doc)) {
     return strcmp(doc["result"]["status"]["webhooks"]["state"] | "", "ready") == 0;
   }
   macro_link_present = false;
   return false;
+}
+
+void updateRemoteHub(JsonObjectConst report) {
+  const char *source = report["source"] | "";
+  const JsonVariantConst sample = report["sample"];
+  const JsonVariantConst main = report["hub"];
+  const JsonVariantConst ext = report["ext"];
+  const bool valid = *source && link_cfg.macro_link_name != source &&
+                     sample.is<uint32_t>() && main.is<bool>() && ext.is<bool>();
+  const bool source_changed = remote_hub_source != source;
+  remote_hub_source = source;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if (!valid || source_changed) remote_hub = hub::RemoteReading();
+  if (valid) {
+    remote_hub.observe(sample.as<uint32_t>(), hub::fromSensors(main.as<bool>(), ext.as<bool>()), millis());
+  }
+  xSemaphoreGive(lock);
 }
 
 void sendQueuedGcode(HTTPClient &http, bool one_only) {
@@ -506,9 +535,12 @@ void task(void *) {
       sensor_post = TelemetryPost();
       info_post = TelemetryPost();
       sensor_post.last_ms = info_post.last_ms = millis() - kPollMs;
+      updateRemoteHub(JsonObjectConst());
     }
     link_cfg = std::move(cfg);
     const bool macro_link = !link_cfg.macro_link_name.isEmpty();
+    const bool read_remote_hub = macro_link && !physicalHubConnected();
+    if (!read_remote_hub && !remote_hub_source.isEmpty()) updateRemoteHub(JsonObjectConst());
     if (!link_cfg.enabled || link_cfg.host.isEmpty() || WiFi.status() != WL_CONNECTED) {
       if (macro_link) {
         revokeSelection();
@@ -524,8 +556,13 @@ void task(void *) {
         discardGcode();
       }
       JsonDocument doc;
-      const bool linked = pollMacroLink(http, doc);
+      const bool linked = pollMacroLink(http, doc, read_remote_hub);
       const JsonObjectConst status = doc["result"]["status"][kMacroStatusObject];
+      if (read_remote_hub && !physicalHubConnected()) {
+        if (linked) updateRemoteHub(status["hub_sensors"]);
+      } else if (!remote_hub_source.isEmpty()) {
+        updateRemoteHub(JsonObjectConst());
+      }
       const JsonObjectConst sensors = status[sensor_variable];
       const JsonObjectConst info = status[info_variable];
       const JsonVariantConst active = info["active"];
@@ -636,6 +673,17 @@ void reportSensors(bool inlet, bool gear, hub::State hub_state, bool buffer_full
 
 void reportActionState(const char *state) {
   reported_action_state.store(state, std::memory_order_relaxed);
+}
+
+hub::State remoteHubState() {
+  const Settings &cfg = settings::get();
+  if (!cfg.macro_link_enabled || !cfg.k1_enabled || physicalHubConnected()) {
+    return hub::State::kUnavailable;
+  }
+  xSemaphoreTake(lock, portMAX_DELAY);
+  const hub::State state = remote_hub.state(millis());
+  xSemaphoreGive(lock);
+  return state;
 }
 
 void sendGcode(const char *script, bool quiet) {

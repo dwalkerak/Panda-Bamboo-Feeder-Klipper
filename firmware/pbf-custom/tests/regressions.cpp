@@ -34,11 +34,13 @@ void print(Print &) {}
 
 namespace moonraker {
 Snapshot value;
+hub::State remote_hub_value = hub::State::kUnavailable;
 std::vector<std::string> scripts;
 uint32_t idle_ack = 0;
 bool moving_at_idle_ack = false;
 Snapshot snapshot() { return value; }
 bool isPrinting() { return value.fresh && value.print_state == PrintState::kPrinting; }
+hub::State remoteHubState() { return remote_hub_value; }
 void sendGcode(const char *script, bool) { scripts.push_back(script); }
 void notify(const char *, const char *) {}
 void acknowledgeIdle(uint32_t generation) {
@@ -137,19 +139,31 @@ void enterAlarm(State s, const String &msg) { enter(s, msg); }
 void settle() { enter(io::value.in2 ? State::kReady : State::kEmpty); }
 void exitStandby(const String &) { enter(State::kReady); }
 int loads = 0, unloads = 0, holds = 0;
-void startLoad(float, bool) { ++loads; state = State::kLoading; motor::moving = true; }
-void startUnload(float, bool) { ++unloads; state = State::kUnloading; motor::moving = true; }
+bool distance_move_from_key = false;
+void startLoad(float, bool, bool from_key = false) {
+  ++loads; state = State::kLoading; motor::moving = true; distance_move_from_key = from_key;
+}
+void startUnload(float, bool, bool from_key = false) {
+  ++unloads; state = State::kUnloading; motor::moving = true; distance_move_from_key = from_key;
+}
+io::Sensors prev{};
+constexpr uint32_t kInsertTimeoutMs = 15000;
+uint32_t state_since = 0;
 void startInsert() { state = State::kInserting; motor::moving = true; }
+void startPreload() { state = State::kPreload; motor::moving = true; }
+void preloadDone() {}
 void startKeyHold(bool) { ++holds; jogging = true; motor::moving = true; }
 float test_pos = 0;
 float pos() { return test_pos; }
 float load_start_pos = 0, load_count_start_pos = 0, load_target_mm = 0;
 bool load_soft_phase = false, load_hub_pending = false;
+hub::Source load_hub_source = hub::Source::kNone;
 constexpr float kSoftLoadMm = 40, kSoftLoadSpeed = 8;
 float unload_start_pos = 0, unload_limit_mm = 0, unload_gear_pos = 0;
 bool unload_full = false, unload_from_loaded = false, unload_past_gear = false;
 enum class HubUnloadPhase { kBypass, kWaiting, kExtra };
 HubUnloadPhase hub_unload_phase = HubUnloadPhase::kBypass;
+hub::Source hub_unload_source = hub::Source::kNone;
 bool hub_unload_in2_armed = false;
 uint16_t hub_unload_extra_mm = 0;
 constexpr float kUnloadExtraMm = 15, kUnloadMarginMm = 300, kUnloadLearnExtraMm = 20;
@@ -543,10 +557,12 @@ void hubMotionCases() {
   constexpr auto kEmpty = hub::State::kEmpty;
   constexpr auto kMain = hub::State::kMain;
   constexpr auto kUnavailable = hub::State::kUnavailable;
-  const auto beginHubFeed = [](hub::State sensor, bool enabled = true) {
+  const auto beginHubFeed = [](hub::State sensor, bool enabled = true,
+                               hub::State remote = hub::State::kUnavailable) {
     settings::current = Settings();
     settings::get().feed_distance_from_hub_main = enabled;
     io::hub_value = sensor;
+    moonraker::remote_hub_value = remote;
     load_start_pos = test_pos = 100;
     load_target_mm = 200;
     motor::moves = 0;
@@ -592,8 +608,30 @@ void hubMotionCases() {
   resetLoadAtHub();
   check(motor::moves == 1, "a hub edge at the end of a completed feed does not restart it");
 
+  beginHubFeed(kUnavailable, true, kEmpty);
+  test_pos = 125;
+  moonraker::remote_hub_value = kMain;
+  resetLoadAtHub();
+  check(load_count_start_pos == 125 && motor::moves == 2, "virtual Hub Main rise resets the feed count");
+
+  beginHubFeed(kUnavailable, true, kEmpty);
+  moonraker::remote_hub_value = kUnavailable;
+  resetLoadAtHub();
+  moonraker::remote_hub_value = kMain;
+  resetLoadAtHub();
+  check(motor::moves == 1 && !load_hub_pending, "expired virtual hub bypasses the rest of the feed");
+
+  beginHubFeed(kEmpty, true, kMain);
+  resetLoadAtHub();
+  check(motor::moves == 1 && load_hub_pending, "a physical hub takes priority over virtual readings");
+  io::hub_value = kUnavailable;
+  resetLoadAtHub();
+  check(motor::moves == 1 && !load_hub_pending, "switching hub source cannot trigger an edge");
+
   const auto beginHubUnload = [](hub::State sensor, uint16_t extra, bool full = true,
-                                 bool in2_enabled = true) {
+                                 bool in2_enabled = true,
+                                 hub::State remote = hub::State::kUnavailable) {
+    moonraker::remote_hub_value = remote;
     beginUnload(100, full, true);
     settings::get().stop_unload_at_hub_main = true;
     settings::get().hub_main_unload_extra_mm = extra;
@@ -657,6 +695,33 @@ void hubMotionCases() {
   io::hub_value = kEmpty;
   unloadTo(50, true);
   check(state == State::kUnloading && motor::moving, "disabled hub stop ignores a valid falling edge");
+
+  beginHubUnload(kUnavailable, 0, true, true, kMain);
+  moonraker::remote_hub_value = kEmpty;
+  unloadTo(50, true);
+  check(state == State::kStaged && !motor::moving, "virtual Hub Main can stop an unload immediately");
+
+  beginHubUnload(kUnavailable, 30, true, true, kMain);
+  moonraker::remote_hub_value = kEmpty;
+  unloadTo(50, true);
+  check(motor::moves == 1 && motor::move_mm == 30 && motor::moving,
+        "virtual Hub Main clear starts the configured extra retract");
+  moonraker::remote_hub_value = kUnavailable;
+  unloadTo(55, true);
+  check(state == State::kUnloading && motor::moving, "expiry leaves a confirmed extra retract bounded");
+  unloadTo(60, false);
+  check(state == State::kUnloaded && !motor::moving && message == "stopped at IN2 after Hub Main",
+        "IN2 caps extra retraction after a virtual hub edge even after expiry");
+
+  beginHubUnload(kUnavailable, 30, true, true, kMain);
+  moonraker::remote_hub_value = kUnavailable;
+  unloadTo(30, true);
+  moonraker::remote_hub_value = kEmpty;
+  unloadTo(40, true);
+  check(state == State::kUnloading && motor::moves == 0, "expired virtual hub cannot start extra retraction");
+  unloadTo(50, false);
+  check(state == State::kUnloaded && message == "stopped at IN2", "expired virtual hub falls back to IN2");
+  moonraker::remote_hub_value = kUnavailable;
   test_pos = 0;
 }
 
@@ -811,34 +876,106 @@ void hubCases() {
 
 void macroSelectionCases() {
   settings::current = Settings();
+  const uint32_t old_now = test_now;
+  state = State::kReady;
+  motor::moving = jogging = web_hold = false;
+  up_click_pending = back_click_pending = swallow_up = swallow_back = false;
   moonraker::Snapshot selection;
   check(!suspendUnselected(selection), "Macro Link off keeps original movement");
   settings::current.macro_link_enabled = true;
   selection.selection_generation = 7;
-  check(suspendUnselected(selection) && moonraker::idle_ack == 7,
-        "Macro Link starts inhibited and acknowledges idle locally");
+  check(suspendUnselected(selection), "Macro Link starts with printer automation inhibited");
+  acknowledgeLocalIdle(selection);
+  check(moonraker::idle_ack == 7, "an unselected idle feeder acknowledges deselection");
   selection.selection_ready = selection.fresh = true;
   check(!suspendUnselected(selection), "fresh selection allows movement");
   state = State::kFeeding;
   motor::moving = true;
-  up_click_pending = back_click_pending = true;
-  io::events = {io::KeyEvent::kUpDown};
   selection.selection_generation = 8;
   selection.selection_ready = false;
-  check(suspendUnselected(selection) && state == State::kReady && moonraker::idle_ack == 8 &&
-            !moonraker::moving_at_idle_ack && !up_click_pending && !back_click_pending &&
-            io::events.empty(), "deselection halts the motor and drops pending input before ack");
+  check(suspendUnselected(selection) && state == State::kReady && !motor::moving,
+        "deselection halts printer-driven feeding");
+  acknowledgeLocalIdle(selection);
+  check(moonraker::idle_ack == 8 && !moonraker::moving_at_idle_ack,
+        "deselection acknowledges after halting printer motion");
+
+  state = State::kEmpty;
+  prev = {false, false, false, false};
+  io::value = {true, false, false, false};
+  check(suspendUnselected(selection) && runPreloadState(io::value) &&
+            state == State::kInserting && motor::moving, "insertion works while unselected");
+  io::value.in2 = true;
+  check(suspendUnselected(selection) && motor::moving && runPreloadState(io::value) &&
+            state == State::kPreload, "the unselected feeder progresses from insertion to preload");
+  motor::moving = false;
+  acknowledgeLocalIdle(selection);
+  check(moonraker::idle_ack == 0, "a local sequence waits to acknowledge until its final state");
+  check(runPreloadState(io::value) && state == State::kStaged, "unselected preload stages filament");
+
+  io::events = {io::KeyEvent::kUpDown, io::KeyEvent::kUpShort};
+  handleKeys(false);
+  check(state == State::kLoading && motor::moving && suspendUnselected(selection) && motor::moving,
+        "the UP button can start and continue a load while unselected");
+  acknowledgeLocalIdle(selection);
+  check(moonraker::idle_ack == 0, "an unselected feeder does not issue a new idle ack during a key load");
+
+  motor::moving = false;
+  state = State::kReady;
+  io::events = {io::KeyEvent::kBackDown, io::KeyEvent::kBackShort};
+  handleKeys(false);
+  test_now += kDoubleClickMs + 1;
+  serviceClicks();
+  check(state == State::kUnloading && motor::moving && suspendUnselected(selection) && motor::moving,
+        "the BACK button can start and continue an unload while unselected");
+
+  state = State::kStaged;
+  motor::moving = false;
+  io::events = {io::KeyEvent::kBackHoldStart};
+  handleKeys(false);
+  check(suspendUnselected(selection) && motor::moving && jogging,
+        "a physical hold continues while unselected");
+  io::events = {io::KeyEvent::kBackHoldEnd};
+  handleKeys(false);
+  check(!motor::moving && !jogging, "releasing the physical button stops the hold");
+
+  startLoad(100, true);
+  check(suspendUnselected(selection) && !motor::moving, "a non-button load halts on deselection");
   selection.selection_ready = true;
   selection.fresh = false;
   motor::moving = true;
-  check(suspendUnselected(selection) && !motor::moving, "stale selection also stops motion");
+  check(suspendUnselected(selection) && !motor::moving, "stale selection stops printer-driven motion");
+  test_now = old_now;
   settings::current = Settings();
+}
+
+void remoteHubCases() {
+  using hub::State;
+  hub::RemoteReading hub;
+  check(hub.state(0) == State::kUnavailable, "no network hub sample starts unavailable");
+  hub.observe(30, State::kMain, 40);
+  hub.observe(30, State::kMain, 200);
+  check(hub.state(200) == State::kUnavailable, "repeated cached first sample stays unavailable");
+  hub.observe(31, hub::fromSensors(true, false), 240);
+  check(hub.state(240) == State::kMain, "changed sample confirms a physical source");
+  hub.observe(31, State::kEmpty, 2100);
+  check(hub.state(2239) == State::kMain, "same sample neither overwrites nor refreshes the reading");
+  check(hub.state(2240) == State::kUnavailable, "remote hub expires two seconds after last change");
+  hub.observe(32, hub::fromSensors(false, false), 2300);
+  check(hub.state(2300) == State::kEmpty, "a new sample recovers, including both sensors clear");
+  hub = hub::RemoteReading();
+  hub.observe(32, State::kMain, 3500);
+  check(hub.state(3500) == State::kUnavailable, "replacing the source requires a new baseline");
+  hub.observe(UINT32_MAX, hub::fromSensors(false, true), UINT32_MAX - 50);
+  check(hub.state(100) == State::kExternal, "receiving clock wrap keeps fresh samples");
+  hub.observe(0, hub::fromSensors(true, true), 150);
+  check(hub.state(150) == State::kBoth, "sample counter wrap counts as a changed reading");
+  check(hub.state(2150) == State::kUnavailable, "wrapped reading expires normally");
 }
 
 int main() {
   settingsCases(); cleanupCases(); menuCases(); freeCases(); keyCases(); unloadCases();
-  relaxCases(); holdMessageCases(); hubCases(); hubMotionCases(); macroSelectionCases();
+  relaxCases(); holdMessageCases(); hubCases(); hubMotionCases(); macroSelectionCases(); remoteHubCases();
   std::cout << "PASS: " << checks
             << " regression checks (settings/API, cleanup, menu, FREE, manual keys, unload limit, "
-               "cold relax, hold messages, filament hub, macro selection)\n";
+               "cold relax, hold messages, local and remote filament hub, macro selection)\n";
 }

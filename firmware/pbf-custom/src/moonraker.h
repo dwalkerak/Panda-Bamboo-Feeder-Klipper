@@ -52,6 +52,7 @@ void acknowledgeIdle(uint32_t generation);
 // Called from the feeder loop. Only the latest snapshot is sent to Klipper.
 void reportSensors(bool inlet, bool gear, hub::State hub_state, bool buffer_full, bool motor_ok);
 void reportActionState(const char *state);  // state must be a string literal
+hub::State remoteHubState();  // a recent physical report from another feeder, if available
 
 // Queued, sent by the background task. Script is plain G-code, e.g. "PAUSE". Quiet scripts are
 // only logged when the printer refuses them (for repeated small test moves).

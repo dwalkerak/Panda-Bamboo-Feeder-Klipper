@@ -41,7 +41,8 @@ with tempfile.TemporaryDirectory(prefix="pbf-regressions-") as directory:
         "bool applyValue(", "bool validate(", "bool set(",
     ])
     feeder = functions("feeder.cpp", [
-        "void startLoadMove(", "void armHubLoad()", "void resetLoadAtHub()", "void armHubUnload()",
+        "void startLoadMove(", "hub::Reading hubReading(", "void armHubLoad()", "void resetLoadAtHub()",
+        "void armHubUnload()",
         "float pathMm()", "float fullUnloadLimit()", "bool bufferFull(", "bool bufferEmpty(",
         "float relaxLimitMm()", "void relaxTick(", "void endHoldMessage(",
         "bool updateHubUnload(", "void updateUnloading(",
@@ -51,7 +52,8 @@ with tempfile.TemporaryDirectory(prefix="pbf-regressions-") as directory:
         "bool actionRunning()", "void stopAction(", "bool filamentAtPrinter()",
         "void upClick()", "void backSingleClick()", "void backDoubleClick()",
         "void stageByUpDoubleClick()", "void handleKey(", "void serviceClicks()",
-        "bool maybeStartFollowing()", "void handleKeys()", "bool suspendUnselected(",
+        "bool maybeStartFollowing()", "void handleKeys(", "bool runPreloadState(",
+        "bool localMotionInProgress()", "bool suspendUnselected(", "void acknowledgeLocalIdle(",
     ])
     (build / "settings_under_test.inc").write_text(settings, encoding="utf-8")
     (build / "feeder_under_test.inc").write_text(feeder, encoding="utf-8")

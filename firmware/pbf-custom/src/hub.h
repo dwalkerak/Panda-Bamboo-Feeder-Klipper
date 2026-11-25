@@ -6,6 +6,43 @@
 namespace hub {
 
 enum class State { kUnavailable, kEmpty, kExternal, kMain, kBoth };
+enum class Source { kNone, kLocal, kRemote };
+
+struct Reading {
+  State state;
+  Source source;
+};
+
+constexpr State fromSensors(bool main, bool ext) {
+  return main ? (ext ? State::kBoth : State::kMain) : (ext ? State::kExternal : State::kEmpty);
+}
+
+// Only a changed sample proves that the physical feeder is still publishing. Klipper can
+// continue returning its last stored sample indefinitely after the feeder disconnects.
+struct RemoteReading {
+  static constexpr uint32_t kTimeoutMs = 2000;
+
+  void observe(uint32_t sample, State reading, uint32_t now) {
+    if (!seen_) {
+      seen_ = true;  // The first response might be cached, so use it only as a baseline.
+    } else if (sample != sample_) {
+      last_change_ms_ = now;
+      state_ = reading;
+    }
+    sample_ = sample;
+  }
+
+  State state(uint32_t now) {
+    if (now - last_change_ms_ >= kTimeoutMs) state_ = State::kUnavailable;
+    return state_;
+  }
+
+ private:
+  bool seen_ = false;
+  uint32_t sample_ = 0;
+  uint32_t last_change_ms_ = 0;
+  State state_ = State::kUnavailable;
+};
 
 inline State decode(uint32_t mv) {
   // GPIO4 measured 1208 mV (both), 1498 mV (external) and 2177 mV (empty).

@@ -248,6 +248,8 @@ float load_start_pos = 0;
 float load_count_start_pos = 0;
 float load_target_mm = 0;
 bool load_hub_pending = false;
+hub::Source load_hub_source = hub::Source::kNone;
+bool distance_move_from_key = false;  // scope the selection bypass to physical controls
 bool load_ext_armed = false;    // stop when the K1 toolhead sensor sees the filament
 bool load_ext_prev = false;     // last toolhead sensor reading, for edge detection
 bool load_ext_baseline = false; // a reading has been taken since the load started
@@ -298,6 +300,7 @@ bool unload_full = false;   // "unload until empty", so reaching the limit means
 bool unload_from_loaded = false;  // started with the filament all the way at the printer
 enum class HubUnloadPhase : uint8_t { kBypass, kWaiting, kExtra };
 HubUnloadPhase hub_unload_phase = HubUnloadPhase::kBypass;
+hub::Source hub_unload_source = hub::Source::kNone;
 bool hub_unload_in2_armed = false;
 uint16_t hub_unload_extra_mm = 0;
 
@@ -723,22 +726,30 @@ void startLoadMove(float mm) {
   }
 }
 
+hub::Reading hubReading(hub::State local) {
+  if (local != hub::State::kUnavailable) return {local, hub::Source::kLocal};
+  const auto remote = moonraker::remoteHubState();
+  return {remote, remote == hub::State::kUnavailable ? hub::Source::kNone : hub::Source::kRemote};
+}
+
 void armHubLoad() {
   load_count_start_pos = load_start_pos;
-  const auto hub_state = io::hubState();
-  load_hub_pending = cfg().feed_distance_from_hub_main &&
-                     hub_state != hub::State::kUnavailable && !hub::mainPresent(hub_state);
+  const auto reading = hubReading(io::hubState());
+  load_hub_source = reading.source;
+  load_hub_pending = cfg().feed_distance_from_hub_main && reading.source != hub::Source::kNone &&
+                     !hub::mainPresent(reading.state);
 }
 
 void resetLoadAtHub() {
   if (!load_hub_pending) return;
-  const auto hub_state = io::hubState();
-  if (hub_state == hub::State::kUnavailable) {
+  const auto reading = hubReading(io::hubState());
+  // A disconnect or a change of source cannot create an edge during an armed move.
+  if (reading.source != load_hub_source) {
     load_hub_pending = false;
     return;
   }
   const float edge_pos = pos();
-  if (!hub::mainPresent(hub_state) || edge_pos - load_start_pos >= load_target_mm ||
+  if (!hub::mainPresent(reading.state) || edge_pos - load_start_pos >= load_target_mm ||
       (!motor::isMoving() && load_soft_phase)) return;
 
   load_hub_pending = false;
@@ -747,13 +758,15 @@ void resetLoadAtHub() {
   logf("load: Hub Main detected filament, restarting the distance count");
 }
 
-void startLoad(float mm, bool full) {
+void startLoad(float mm, bool full, bool from_key = false) {
   applyMovePressure();
+  distance_move_from_key = from_key;
   load_full = full;
   load_start_pos = pos();
   load_target_mm = mm;
   armHubLoad();
   moonraker::Snapshot k1 = moonraker::snapshot();
+  if (!moonraker::automationAllowed(k1)) k1 = moonraker::Snapshot();
   load_ext_armed = cfg().stop_at_extruder;
   load_ext_baseline = k1.fresh;
   load_ext_prev = k1.ext_sensor;
@@ -775,15 +788,18 @@ void startLoad(float mm, bool full) {
 }
 
 void armHubUnload() {
-  hub_unload_phase = cfg().stop_unload_at_hub_main && hub::mainPresent(io::hubState())
+  const auto reading = hubReading(io::hubState());
+  hub_unload_source = reading.source;
+  hub_unload_phase = cfg().stop_unload_at_hub_main && hub::mainPresent(reading.state)
                          ? HubUnloadPhase::kWaiting : HubUnloadPhase::kBypass;
   hub_unload_in2_armed = cfg().stop_unload_at_in2 && io::sensors().in2;
   hub_unload_extra_mm = cfg().hub_main_unload_extra_mm;
 }
 
 // Pulls the filament back until a configured stop, or for at most `limit_mm` before the stop.
-void startUnload(float limit_mm, bool full) {
+void startUnload(float limit_mm, bool full, bool from_key = false) {
   applyMovePressure();
+  distance_move_from_key = from_key;
   unload_full = full;
   // Only a full unload that starts at the printer measures the whole path.
   moonraker::Snapshot k1 = moonraker::snapshot();
@@ -863,7 +879,8 @@ void endRefill(const char *why) {
 void preloadDone() {
   preload_done_ms = millis();
   moonraker::Snapshot k1 = moonraker::snapshot();
-  bool printing = k1.fresh && k1.print_state == moonraker::PrintState::kPrinting;
+  bool printing = moonraker::automationAllowed(k1) && k1.fresh &&
+                  k1.print_state == moonraker::PrintState::kPrinting;
   refill_assist = runout_used_known && printing;
   runout_used_known = false;
   if (!refill_assist) return;
@@ -1820,12 +1837,12 @@ bool updateHubUnload(const io::Sensors &s, float moved) {
     return true;
   }
 
-  const auto hub_state = io::hubState();
-  if (hub_state == hub::State::kUnavailable) {
+  const auto reading = hubReading(io::hubState());
+  if (reading.source != hub_unload_source) {
     hub_unload_phase = HubUnloadPhase::kBypass;
     return false;
   }
-  const bool main_on = hub::mainPresent(hub_state);
+  const bool main_on = hub::mainPresent(reading.state);
   // A tie is ambiguous because the two sensors are debounced independently.
   if (in2_cleared) {
     motor::halt();
@@ -2172,20 +2189,10 @@ int32_t standbyInS(uint32_t now) {
   return idle >= wait ? 0 : (int32_t)((wait - idle + 999) / 1000);
 }
 
-void runState(const io::Sensors &s, uint32_t now) {
-  // Let a stopped manual move's UP click finish before restarting automatic feeding.
-  bool waiting_for_up = up_stop_press || (up_click_pending && up_click_stopped);
+bool runPreloadState(const io::Sensors &s) {
   bool in1_rise = s.in1 && !prev.in1;
-  bool in1_fall = !s.in1 && prev.in1;
   bool in2_rise = s.in2 && !prev.in2;
-
   switch (state) {
-    case State::kNoDriver:
-    case State::kStuck:
-    case State::kError:
-    case State::kFree:  // handled by freeTick
-      break;
-
     case State::kEmpty:
       if (s.in2) startPreload();
       else if (in1_rise) startInsert();
@@ -2218,15 +2225,39 @@ void runState(const io::Sensors &s, uint32_t now) {
       }
       break;
 
+    case State::kTailOut:
+      if (in2_rise) startPreload();
+      else if (in1_rise) startInsert();
+      break;
+
+    case State::kUnloaded:
+      if (in2_rise) startPreload();
+      else if (!s.in1 && !s.in2) enter(State::kEmpty);
+      break;
+
+    default:
+      return false;
+  }
+  return true;
+}
+
+void runState(const io::Sensors &s, uint32_t now, bool printer_automation) {
+  // While unselected, a held key owns the motor until it is released.
+  if (!printer_automation && jogging) return;
+  if (runPreloadState(s)) return;
+  // Let a stopped manual move's UP click finish before restarting automatic feeding.
+  const bool waiting_for_up = up_stop_press || (up_click_pending && up_click_stopped);
+  const bool in1_fall = !s.in1 && prev.in1;
+  switch (state) {
     case State::kStaged:  // buffer feeding paused here, e.g. to swap the PTFE tube
       if (!s.in2) {
         enter(s.in1 ? State::kInsertWait : State::kEmpty);
-      } else if (moonraker::isPrinting()) {
+      } else if (printer_automation && moonraker::isPrinting()) {
         // The printer needs the buffer working; staying paused would let it pull filament
         // straight through the gear for the whole print.
         logf("%s started printing: leaving STAGED so the buffer works", pn());
         enter(State::kReady, String(pn()) + " printing: buffer on");
-      } else if (!waiting_for_up) {
+      } else if (printer_automation && !waiting_for_up) {
         maybeStartFollowing();
       }
       break;
@@ -2237,6 +2268,7 @@ void runState(const io::Sensors &s, uint32_t now) {
         enter(State::kTailOut, "runout during load");
         break;
       }
+      if (!printer_automation) load_ext_armed = load_expect_edge = false;
       if (load_ext_armed) {
         moonraker::Snapshot k1 = moonraker::snapshot();
         if (!k1.fresh) {
@@ -2315,6 +2347,7 @@ void runState(const io::Sensors &s, uint32_t now) {
         message = "spool empty soon";
         logf("tail passed the inlet sensor");
       }
+      if (!printer_automation) break;
       // Keep sensor transitions live, and let a print take over even with key locking off.
       if (waiting_for_up && moonraker::snapshot().print_state != moonraker::PrintState::kPrinting) break;
       heldCarriageTick(s);
@@ -2347,6 +2380,10 @@ void runState(const io::Sensors &s, uint32_t now) {
       break;
 
     case State::kStandby:
+      if (!printer_automation) {
+        if (!s.in2) enterRunout(tail_passed ? "runout: printer handles it" : "filament gone");
+        break;
+      }
       heldCarriageTick(s);  // a tube letting go of its fitting shows up here too
       if (!s.in2) {
         enterRunout(tail_passed ? "runout: printer handles it" : "filament gone");
@@ -2365,18 +2402,11 @@ void runState(const io::Sensors &s, uint32_t now) {
       updateFeeding(s, in1_fall);
       break;
 
-    case State::kTailOut:
-      if (in2_rise) startPreload();
-      else if (in1_rise) startInsert();
-      break;
-
     case State::kUnloading:
       updateUnloading(s);
       break;
 
-    case State::kUnloaded:
-      if (in2_rise) startPreload();
-      else if (!s.in1 && !s.in2) enter(State::kEmpty);
+    default:
       break;
 
   }
@@ -2470,7 +2500,7 @@ void upClick() {
   }
   if (s.in2) {
     logf("UP click: feed %u mm", cfg().load_mm);
-    startLoad(cfg().load_mm, true);
+    startLoad(cfg().load_mm, true, true);
   } else if (s.in1) {
     startInsert();  // filament at the inlet but not in the gear yet: grab it
   }
@@ -2483,7 +2513,7 @@ void backSingleClick() {
   }
   if (motor::isMoving()) motor::halt();
   logf("BACK click: retract %u mm", cfg().unload_mm);
-  startUnload(cfg().unload_mm, false);
+  startUnload(cfg().unload_mm, false, true);
   unload_from_click = true;
   unload_click_ms = millis();
 }
@@ -2492,7 +2522,7 @@ void backDoubleClick() {
   if (motor::isMoving()) motor::halt();
   logf("BACK double click: unload until empty");
   unload_from_click = false;
-  startUnload(fullUnloadLimit(), true);
+  startUnload(fullUnloadLimit(), true, true);
 }
 
 void stageByUpDoubleClick() {
@@ -2681,13 +2711,13 @@ void serviceClicks() {
   }
 }
 
-void handleKeys() {
+void handleKeys(bool printer_automation = true) {
   bool print_active = cfg().k1_enabled && printerHasActivePrint();
-  if (print_active && ui::menuActive()) {
+  if ((print_active || !printer_automation) && ui::menuActive()) {
     ui::menuClose();
     applyPressure();
     up_click_pending = back_click_pending = false;
-    logf("settings menu closed: %s has an active print", pn());
+    if (print_active) logf("settings menu closed: %s has an active print", pn());
   }
   io::KeyEvent e;
   while ((e = io::nextKey()) != io::KeyEvent::kNone) {
@@ -2707,6 +2737,7 @@ void handleKeys() {
       continue;
     }
     if (e == io::KeyEvent::kBothLong) {
+      if (!printer_automation) continue;
       if (print_active) {
         message = String(pn()) + " has an active print";
         logf("settings menu refused: %s", message.c_str());
@@ -2810,6 +2841,7 @@ void drawUi(uint32_t now) {
   screen.hint = currentHint();
   screen.ip_in_hint = arrowShown() && !locked();
   screen.feed = feedArrow(now);
+  screen.hub_state = hubReading(io::hubState()).state;
   ui::drawMain(screen);
 }
 
@@ -2845,16 +2877,25 @@ bool busyForManual() {
          state == State::kNoDriver;
 }
 
+bool localMotionInProgress() {
+  return state == State::kInserting || state == State::kPreload ||
+         (distance_move_from_key && (state == State::kLoading || state == State::kUnloading)) ||
+         (jogging && !web_hold);
+}
+
 bool suspendUnselected(const moonraker::Snapshot &selection) {
   if (moonraker::automationAllowed(selection)) return false;
-  if (actionRunning() || state == State::kFeeding || web_hold || jogging) {
+  if (testActive() || (!localMotionInProgress() &&
+      (actionRunning() || state == State::kFeeding || web_hold || jogging))) {
     motor::halt();
     stopAction("feeder not selected in Klipper");
   }
-  up_click_pending = up_stop_press = up_click_stopped = back_click_pending = false;
-  while (io::nextKey() != io::KeyEvent::kNone) {}
-  if (!motor::isMoving()) moonraker::acknowledgeIdle(selection.selection_generation);
   return true;
+}
+
+void acknowledgeLocalIdle(const moonraker::Snapshot &selection) {
+  const bool idle = !localMotionInProgress() && !motor::isMoving();
+  moonraker::acknowledgeIdle(idle ? selection.selection_generation : 0);
 }
 
 }  // namespace
@@ -2904,18 +2945,23 @@ void update() {
 
   const bool macro_link = cfg().macro_link_enabled;
   const auto selection = macro_link ? moonraker::snapshot() : moonraker::Snapshot();
-  if (!suspendUnselected(selection)) {
-    handleKeys();
-    serviceClicks();
+  const bool printer_automation = !suspendUnselected(selection);
+  handleKeys(printer_automation);
+  serviceClicks();
+  if (printer_automation) {
     if ((int32_t)(millis() - web_hold_deadline) > 0) {
       web_hold_refused = false;  // the refused press has ended (or its release was lost)
       if (web_hold) stopWebHold("no keep-alive");
     }
     freeTick(now);
-    if (!ui::menuActive()) runState(s, now);
+  }
+  if (!ui::menuActive()) runState(s, now, printer_automation);
+  if (printer_automation) {
     nofeedTick();
     ptestTick(now);
     btestTick(now);
+  } else {
+    acknowledgeLocalIdle(selection);
   }
   flushBufferSummary(now);
   releaseIfIdle(now);
@@ -3092,11 +3138,16 @@ void appendStatusJson(String &out) {
   logbuf::appendJsonString(out, currentHint().c_str());
   out += ",\"in1\":" + String(s.in1 ? 1 : 0);
   out += ",\"in2\":" + String(s.in2 ? 1 : 0);
-  const auto hub_state = io::hubState();
-  const bool hub_connected = hub_state != hub::State::kUnavailable;
+  const auto local_hub = io::hubState();
+  const bool hub_connected = local_hub != hub::State::kUnavailable;
+  const auto hub_state = hubReading(local_hub).state;
   out += ",\"hub_connected\":";
   out += hub_connected ? "true" : "false";
-  if (hub_connected) {
+  out += ",\"hub_source\":";
+  if (hub_state == hub::State::kUnavailable) {
+    out += "\"none\",\"hub\":null";
+  } else {
+    out += hub_connected ? "\"local\"" : "\"remote\"";
     out += ",\"hub\":{\"ext\":";
     out += hub::externalPresent(hub_state) ? "true" : "false";
     out += ",\"main\":";

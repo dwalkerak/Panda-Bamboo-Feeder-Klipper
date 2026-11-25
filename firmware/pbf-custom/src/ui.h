@@ -13,6 +13,7 @@ struct MainScreen {
   String hint;    // what the keys do now
   bool ip_in_hint = false;  // the hint line starts with the IP, so line 3 leaves it out
   float feed = -1;          // feed arrow beside the title: -1 = hidden, 0..1 = share filled
+  hub::State hub_state = hub::State::kUnavailable;
 };
 
 enum class MenuAction { kNone, kExit, kPressureTest, kBufferTest, kFullTest };
