@@ -1,5 +1,5 @@
 // Link to the printer's Moonraker API (any Klipper printer; developed on a Creality K1 Max). A
-// background task polls the printer state every kPollMs and sends queued G-code; nothing here
+// background task polls the printer state at the configured interval and sends queued G-code; nothing here
 // blocks the main loop.
 #pragma once
 

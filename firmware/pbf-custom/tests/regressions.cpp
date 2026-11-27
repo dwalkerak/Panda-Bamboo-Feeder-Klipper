@@ -53,6 +53,13 @@ namespace stats {
 int unload_jams = 0;
 void addUnloadJam() { ++unload_jams; }
 }
+namespace peer_hub {
+String source_address;
+hub::State value = hub::State::kUnavailable;
+hub::State state(const String &address) {
+  return address == source_address ? value : hub::State::kUnavailable;
+}
+}
 namespace motor {
 bool moving = false;
 bool isMoving() { return moving; }
@@ -242,6 +249,42 @@ void settingsCases() {
   check(server.status == 200 && settings::get().pressure_level == 9 && settings::get().load_mm == 700,
         "valid web batch applied");
   check(settings::saves == saves + 1, "valid web batch persists once");
+
+  check(settings::get().moonraker_poll_interval_ms == 250, "Moonraker polling defaults to 250 ms");
+  server.fields = {{"moonraker_poll_interval_ms", "500"}};
+  handleSettingsPost();
+  check(server.status == 200 && settings::get().moonraker_poll_interval_ms == 500,
+        "Moonraker polling interval is configurable through the settings API");
+  for (const char *bad : {"49", "1001"}) {
+    server.fields = {{"moonraker_poll_interval_ms", bad}};
+    handleSettingsPost();
+    check(server.status == 400 && settings::get().moonraker_poll_interval_ms == 500,
+          "out-of-range polling intervals keep the previous value");
+  }
+
+  check(settings::get().moonraker_post_retry_ms == 2000, "telemetry retry defaults to 2000 ms");
+  server.fields = {{"moonraker_post_retry_ms", "4000"}};
+  handleSettingsPost();
+  check(server.status == 200 && settings::get().moonraker_post_retry_ms == 4000,
+        "telemetry retry delay is configurable through the settings API");
+  for (const char *bad : {"99", "60001"}) {
+    server.fields = {{"moonraker_post_retry_ms", bad}};
+    handleSettingsPost();
+    check(server.status == 400 && settings::get().moonraker_post_retry_ms == 4000,
+          "out-of-range retry delays keep the previous value");
+  }
+
+  check(settings::get().moonraker_post_timeout_ms == 1000, "telemetry read timeout defaults to 1000 ms");
+  server.fields = {{"moonraker_post_timeout_ms", "1500"}};
+  handleSettingsPost();
+  check(server.status == 200 && settings::get().moonraker_post_timeout_ms == 1500,
+        "telemetry read timeout is configurable through the settings API");
+  for (const char *bad : {"99", "5001"}) {
+    server.fields = {{"moonraker_post_timeout_ms", bad}};
+    handleSettingsPost();
+    check(server.status == 400 && settings::get().moonraker_post_timeout_ms == 1500,
+          "out-of-range read timeouts keep the previous value");
+  }
 
   check(!settings::get().feed_distance_from_hub_main && !settings::get().stop_unload_at_hub_main &&
             settings::get().hub_main_unload_extra_mm == 80, "hub controls default to off with 80 mm extra");
@@ -658,11 +701,12 @@ void hubMotionCases() {
   beginHubUnload(kMain, 30, false, false);
   io::hub_value = kEmpty;
   unloadTo(95, true);
-  check(motor::move_mm == 5 && motor::moving, "distance unload caps the extra by the requested distance");
+  check(motor::move_mm == 30 && motor::moving,
+        "hub clearance replaces the remaining unload distance with the configured extra");
   motor::moving = false;
-  unloadTo(100, true);
+  unloadTo(125, true);
   check(state == State::kStaged && message == "Hub Main extra retraction done",
-        "finishing the bounded retract stages filament still in the gear");
+        "finishing the extra retract stages filament still in the gear");
 
   for (bool tied : {false, true}) {
     beginHubUnload(kMain, 30);
@@ -972,9 +1016,57 @@ void remoteHubCases() {
   check(hub.state(2150) == State::kUnavailable, "wrapped reading expires normally");
 }
 
+void directHubCases() {
+  using hub::Source;
+  using hub::State;
+  settings::current = Settings();
+  check(settings::get().remote_hub_address.isEmpty(), "old settings default to the Klipper hub link");
+  check(settings::set("remote_hub_address", " 192.168.1.96 ", false) &&
+            settings::get().remote_hub_address == "192.168.1.96",
+        "accept and trim a direct feeder IPv4 address");
+  for (const char *bad : {"http://192.168.1.96", "192.168.1.96:80", "192.168.1.96/path",
+                          "192.168.1.256", "192.168.1", "192..1.96", "192.168.1.096",
+                          "192.168.1.96\n192.168.1.98", "peer.local"}) {
+    check(!settings::set("remote_hub_address", bad, false) &&
+              settings::get().remote_hub_address == "192.168.1.96",
+          "reject invalid peer addresses without changing configuration");
+  }
+
+  peer_hub::source_address = "192.168.1.96";
+  peer_hub::value = State::kExternal;
+  moonraker::remote_hub_value = State::kMain;
+  auto reading = hubReading(State::kUnavailable);
+  check(reading.source == Source::kDirect && reading.state == State::kExternal,
+        "the configured direct source works with Macro Link disabled");
+  reading = hubReading(State::kEmpty);
+  check(reading.source == Source::kLocal && reading.state == State::kEmpty,
+        "a local hub takes priority over the direct peer");
+  settings::get().remote_hub_address = "192.168.1.98";
+  reading = hubReading(State::kUnavailable);
+  check(reading.source == Source::kNone && reading.state == State::kUnavailable,
+        "a changed or stale direct source cannot fall back to cached Klipper values");
+  check(settings::set("remote_hub_address", "", false) &&
+            hubReading(State::kUnavailable).source == Source::kRemote,
+        "clearing the peer restores the configured Klipper hub path");
+
+  hub::TimedReading direct;
+  check(direct.state(100) == State::kUnavailable, "the direct cache starts empty");
+  direct.refresh(State::kEmpty, 100);
+  check(direct.state(100) == State::kEmpty, "the first direct response can be used immediately");
+  direct.refresh(State::kEmpty, 1000);
+  check(direct.state(2999) == State::kEmpty, "unchanged direct sensor values refresh the lease");
+  check(direct.state(3000) == State::kUnavailable, "direct sensor values expire after two seconds");
+  direct.refresh(State::kMain, 3100);
+  direct.refresh(State::kUnavailable, 3300);
+  check(direct.state(3300) == State::kUnavailable, "an explicit peer disconnect clears the reading");
+  settings::current = Settings();
+  peer_hub::value = moonraker::remote_hub_value = State::kUnavailable;
+}
+
 int main() {
   settingsCases(); cleanupCases(); menuCases(); freeCases(); keyCases(); unloadCases();
   relaxCases(); holdMessageCases(); hubCases(); hubMotionCases(); macroSelectionCases(); remoteHubCases();
+  directHubCases();
   std::cout << "PASS: " << checks
             << " regression checks (settings/API, cleanup, menu, FREE, manual keys, unload limit, "
                "cold relax, hold messages, local and remote filament hub, macro selection)\n";

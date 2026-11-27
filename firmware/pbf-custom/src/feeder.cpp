@@ -5,6 +5,7 @@
 #include "logbuf.h"
 #include "moonraker.h"
 #include "motor.h"
+#include "peer_hub.h"
 #include "settings.h"
 #include "stats.h"
 #include "ui.h"
@@ -728,6 +729,11 @@ void startLoadMove(float mm) {
 
 hub::Reading hubReading(hub::State local) {
   if (local != hub::State::kUnavailable) return {local, hub::Source::kLocal};
+  const auto &address = cfg().remote_hub_address;
+  if (!address.isEmpty()) {
+    const auto direct = peer_hub::state(address);
+    return {direct, direct == hub::State::kUnavailable ? hub::Source::kNone : hub::Source::kDirect};
+  }
   const auto remote = moonraker::remoteHubState();
   return {remote, remote == hub::State::kUnavailable ? hub::Source::kNone : hub::Source::kRemote};
 }
@@ -1824,7 +1830,7 @@ void updateFeeding(const io::Sensors &s, bool in1_fall) {
   message = "fed " + String(fed, 1) + "mm";
 }
 
-bool updateHubUnload(const io::Sensors &s, float moved) {
+bool updateHubUnload(const io::Sensors &s) {
   if (hub_unload_phase == HubUnloadPhase::kBypass) return false;
   const bool in2_cleared = hub_unload_in2_armed && !s.in2;
   if (hub_unload_phase == HubUnloadPhase::kExtra) {
@@ -1854,8 +1860,7 @@ bool updateHubUnload(const io::Sensors &s, float moved) {
   if (main_on || !motor::isMoving()) return false;
 
   motor::halt();
-  float extra = hub_unload_extra_mm;
-  if (!unload_full) extra = min(extra, unload_limit_mm - moved);
+  const float extra = hub_unload_extra_mm;
   if (extra > 0) {
     hub_unload_phase = HubUnloadPhase::kExtra;
     motor::moveMm(Dir::kRetract, extra, cfg().unload_speed);
@@ -1869,7 +1874,7 @@ bool updateHubUnload(const io::Sensors &s, float moved) {
 
 void updateUnloading(const io::Sensors &s) {
   float moved = unload_start_pos - pos();
-  if (updateHubUnload(s, moved)) return;
+  if (updateHubUnload(s)) return;
   if (!unload_past_gear) {
     if (!s.in2) {
       const bool stop_at_in2 = cfg().stop_unload_at_in2;

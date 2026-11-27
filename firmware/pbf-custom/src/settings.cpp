@@ -15,8 +15,8 @@ Settings current;
 constexpr const char *kNamespace = "pbfcfg";
 constexpr size_t kNameMax = 12;    // fits the OLED lines it appears in
 constexpr size_t kSensorMax = 64;
-// Guards the Strings link() copies: the Moonraker task reads them on the other core while the web
-// page may be replacing them here. Recursive because set() calls save().
+// Guards the settings copied by background tasks while the web page may be replacing them.
+// Recursive because set() calls save().
 SemaphoreHandle_t lock = nullptr;
 
 struct Guard {
@@ -43,6 +43,25 @@ bool assignFeederName(String &field, String name) {
     if (!letter && !(i > 0 && (c == '_' || (c >= '0' && c <= '9')))) return false;
   }
   field = name;
+  return true;
+}
+
+bool assignRemoteHubAddress(String &field, String address) {
+  address.trim();
+  if (!address.isEmpty()) {
+    const char *p = address.c_str();
+    for (int octet = 0; octet < 4; ++octet) {
+      if (*p < '0' || *p > '9' || (*p == '0' && p[1] >= '0' && p[1] <= '9')) return false;
+      unsigned number = 0;
+      do {
+        number = number * 10 + (*p++ - '0');
+        if (number > 255) return false;
+      } while (*p >= '0' && *p <= '9');
+      if (*p != (octet == 3 ? '\0' : '.')) return false;
+      if (octet != 3) ++p;
+    }
+  }
+  field = address;
   return true;
 }
 
@@ -74,6 +93,9 @@ void sanitize(Settings &s) {
   s.hold_ma = clampValue<uint16_t>(s.hold_ma, 50, hw::pressureLevelToMa(hw::kMaxPressureLevel));
   if (s.move_level) s.move_level = clampValue<uint8_t>(s.move_level, hw::kMinPressureLevel, hw::kMaxPressureLevel);
   if (s.printer_port == 0) s.printer_port = 7125;
+  s.moonraker_poll_interval_ms = clampValue<uint16_t>(s.moonraker_poll_interval_ms, 50, 1000);
+  s.moonraker_post_retry_ms = clampValue<uint16_t>(s.moonraker_post_retry_ms, 100, 60000);
+  s.moonraker_post_timeout_ms = clampValue<uint16_t>(s.moonraker_post_timeout_ms, 100, 5000);
   String name;
   for (size_t i = 0; i < s.printer_name.length(); i++) {
     char c = s.printer_name[i];
@@ -106,10 +128,19 @@ Link link() {
   l.name = current.printer_name;
   l.host = current.printer_host;
   l.port = current.printer_port;
+  l.poll_interval_ms = current.moonraker_poll_interval_ms;
+  l.post_retry_ms = current.moonraker_post_retry_ms;
+  l.post_timeout_ms = current.moonraker_post_timeout_ms;
   l.api_key = current.api_key;
   l.sensor = current.sensor;
   if (current.macro_link_enabled) l.macro_link_name = current.macro_link_name;
+  l.direct_hub = !current.remote_hub_address.isEmpty();
   return l;
+}
+
+String remoteHubAddress() {
+  Guard g;
+  return current.remote_hub_address;
 }
 
 void load() {
@@ -137,6 +168,8 @@ void load() {
   current.macro_link_name = d.macro_link_name;
   assignFeederName(current.macro_link_name,
                    prefs.getString("macro_name", prefs.getString("macro_prefix", d.macro_link_name)));
+  current.remote_hub_address = "";
+  assignRemoteHubAddress(current.remote_hub_address, prefs.getString("hub_peer_ip", ""));
   current.stuck_mm = prefs.getUShort("stuck", d.stuck_mm);
   current.overfeed_mm = prefs.getUChar("overfeed", d.overfeed_mm);
   current.ptest_temp = prefs.getUShort("ptest_t", d.ptest_temp);
@@ -164,6 +197,9 @@ void load() {
   current.sensor = prefs.getString("sensor", d.sensor);
   current.api_key = prefs.getString("api_key", "");
   current.printer_port = prefs.getUShort("k1_port", d.printer_port);
+  current.moonraker_poll_interval_ms = prefs.getUShort("mr_poll_ms", d.moonraker_poll_interval_ms);
+  current.moonraker_post_retry_ms = prefs.getUShort("mr_retry_ms", d.moonraker_post_retry_ms);
+  current.moonraker_post_timeout_ms = prefs.getUShort("mr_post_ms", d.moonraker_post_timeout_ms);
   current.lock_printing = prefs.getBool("k1_lock", d.lock_printing);
   current.pause_on_stuck = prefs.getBool("k1_pause", d.pause_on_stuck);
   current.nofeed_mm = prefs.getUShort("nofeed_mm", d.nofeed_mm);
@@ -204,6 +240,7 @@ void save() {
   prefs.putUShort("hub_unload_mm", current.hub_main_unload_extra_mm);
   prefs.putBool("macro_link_en", current.macro_link_enabled);
   prefs.putString("macro_name", current.macro_link_name);
+  prefs.putString("hub_peer_ip", current.remote_hub_address);
   prefs.putUShort("stuck", current.stuck_mm);
   prefs.putUChar("overfeed", current.overfeed_mm);
   prefs.putUShort("ptest_t", current.ptest_temp);
@@ -226,6 +263,9 @@ void save() {
   prefs.putString("sensor", current.sensor);
   prefs.putString("api_key", current.api_key);
   prefs.putUShort("k1_port", current.printer_port);
+  prefs.putUShort("mr_poll_ms", current.moonraker_poll_interval_ms);
+  prefs.putUShort("mr_retry_ms", current.moonraker_post_retry_ms);
+  prefs.putUShort("mr_post_ms", current.moonraker_post_timeout_ms);
   prefs.putBool("k1_lock", current.lock_printing);
   prefs.putBool("k1_pause", current.pause_on_stuck);
   prefs.putUShort("nofeed_mm", current.nofeed_mm);
@@ -269,6 +309,8 @@ void appendJson(String &out) {
   out += ",\"macro_link_enabled\":" + String(s.macro_link_enabled ? "true" : "false");
   out += ",\"macro_link_name\":";
   logbuf::appendJsonString(out, s.macro_link_name.c_str());
+  out += ",\"remote_hub_address\":";
+  logbuf::appendJsonString(out, s.remote_hub_address.c_str());
   out += ",\"stuck_mm\":" + String(s.stuck_mm);
   out += ",\"overfeed_mm\":" + String(s.overfeed_mm);
   out += ",\"ptest_temp\":" + String(s.ptest_temp);
@@ -294,6 +336,9 @@ void appendJson(String &out) {
   out += ",\"printer_host\":";
   logbuf::appendJsonString(out, s.printer_host.c_str());
   out += ",\"printer_port\":" + String(s.printer_port);
+  out += ",\"moonraker_poll_interval_ms\":" + String(s.moonraker_poll_interval_ms);
+  out += ",\"moonraker_post_retry_ms\":" + String(s.moonraker_post_retry_ms);
+  out += ",\"moonraker_post_timeout_ms\":" + String(s.moonraker_post_timeout_ms);
   out += ",\"api_key_set\":" + String(s.api_key.length() ? "true" : "false");
   out += ",\"lock_printing\":" + String(s.lock_printing ? "true" : "false");
   out += ",\"pause_on_stuck\":" + String(s.pause_on_stuck ? "true" : "false");
@@ -377,6 +422,7 @@ bool applyValue(Settings &s, const String &name, const String &value) {
     valid = assignInteger(s.hub_main_unload_extra_mm, value, 0, kMaxHubUnloadExtraMm);
   else if (name == "macro_link_enabled") s.macro_link_enabled = on;
   else if (name == "macro_link_name") valid = assignFeederName(s.macro_link_name, value);
+  else if (name == "remote_hub_address") valid = assignRemoteHubAddress(s.remote_hub_address, value);
   else if (name == "stuck_mm") valid = assignInteger(s.stuck_mm, value, 30, 500);
   else if (name == "overfeed_mm") valid = assignInteger(s.overfeed_mm, value, 0, 25);
   else if (name == "ptest_temp") valid = assignInteger(s.ptest_temp, value, 150, 300);
@@ -399,6 +445,12 @@ bool applyValue(Settings &s, const String &name, const String &value) {
   else if (name == "sensor") s.sensor = value;
   else if (name == "api_key") s.api_key = value;
   else if (name == "printer_port") valid = assignInteger(s.printer_port, value, 1, 65535);
+  else if (name == "moonraker_poll_interval_ms")
+    valid = assignInteger(s.moonraker_poll_interval_ms, value, 50, 1000);
+  else if (name == "moonraker_post_retry_ms")
+    valid = assignInteger(s.moonraker_post_retry_ms, value, 100, 60000);
+  else if (name == "moonraker_post_timeout_ms")
+    valid = assignInteger(s.moonraker_post_timeout_ms, value, 100, 5000);
   else if (name == "lock_printing") s.lock_printing = on;
   else if (name == "pause_on_stuck") s.pause_on_stuck = on;
   else if (name == "nofeed_mm") valid = assignInteger(s.nofeed_mm, value, 30, 2000, true);

@@ -1,5 +1,7 @@
 #include "io.h"
 
+#include <atomic>
+
 #include "config.h"
 #include "settings.h"
 
@@ -28,7 +30,7 @@ Debounced key_up{pins::kKeyUp}, key_back{pins::kKeyBack};
 Sensors current{};
 volatile uint32_t buf_pos_edges = 0;
 
-hub::State hub_stable = hub::State::kUnavailable;
+std::atomic<hub::State> hub_stable{hub::State::kUnavailable};
 hub::State hub_candidate = hub::State::kUnavailable;
 uint32_t hub_candidate_since = 0;
 uint32_t hub_last_sample_ms = 0;
@@ -49,7 +51,7 @@ void updateHub(uint32_t now) {
     hub_candidate = state;
     hub_candidate_since = now;
   } else if (now - hub_candidate_since >= kHubDebounceMs) {
-    hub_stable = state;
+    hub_stable.store(state, std::memory_order_relaxed);
   }
 }
 
@@ -209,7 +211,7 @@ void update() {
 }
 
 const Sensors &sensors() { return current; }
-hub::State hubState() { return hub_stable; }
+hub::State hubState() { return hub_stable.load(std::memory_order_relaxed); }
 uint32_t bufPosEdges() { return buf_pos_edges; }
 void resetBufPosEdges() { buf_pos_edges = 0; }
 

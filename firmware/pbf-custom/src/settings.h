@@ -22,6 +22,7 @@ struct Settings {
   uint16_t hub_main_unload_extra_mm = 80;
   bool macro_link_enabled = false;  // use Klipper's feeder selection and report telemetry
   String macro_link_name = "pbf";
+  String remote_hub_address;  // peer IPv4 address, empty uses the Klipper hub link
   uint16_t stuck_mm = 80;       // feeding this far without the carriage returning = stuck
   uint8_t overfeed_mm = 8;      // fed after the carriage leaves its rest position: how much slack
                                 // the buffer parks with. More = fewer top-ups; the buffer test
@@ -53,6 +54,9 @@ struct Settings {
                                     // Printable ASCII only, the OLED font has nothing else.
   String printer_host;
   uint16_t printer_port = 7125;
+  uint16_t moonraker_poll_interval_ms = 250;
+  uint16_t moonraker_post_retry_ms = 2000;
+  uint16_t moonraker_post_timeout_ms = 1000;
   // Moonraker API key, sent as X-Api-Key. Only needed when Moonraker does not trust the feeder's
   // address ([authorization] trusted_clients). Never sent back to the web page.
   String api_key;
@@ -92,9 +96,13 @@ struct Link {
   String name;
   String host;
   uint16_t port = 0;
+  uint16_t poll_interval_ms = 0;
+  uint16_t post_retry_ms = 0;
+  uint16_t post_timeout_ms = 0;
   String api_key;
   String sensor;
   String macro_link_name;    // empty when Macro Link is disabled
+  bool direct_hub = false;
 };
 
 namespace settings {
@@ -105,6 +113,7 @@ constexpr size_t kFeederNameMax = 24;
 
 Settings &get();
 Link link();  // safe to call from any task
+String remoteHubAddress();  // safe to call from any task
 void load();
 void save();
 void resetToDefaults();

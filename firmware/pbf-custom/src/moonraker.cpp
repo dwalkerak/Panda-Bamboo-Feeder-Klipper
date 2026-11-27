@@ -13,12 +13,10 @@
 namespace moonraker {
 namespace {
 
-constexpr uint32_t kPollMs = 200;
 constexpr uint32_t kStaleMs = 3000;
 constexpr uint32_t kHttpTimeoutMs = 1500;
 constexpr uint32_t kGcodeTimeoutMs = 15000;  // PAUSE waits for the moves to finish
-constexpr uint32_t kStatusTimeoutMs = 400;
-constexpr uint32_t kStatusRetryMs = 2000;
+constexpr uint32_t kStatusConnectTimeoutMs = 1000;
 constexpr uint32_t kHubHeartbeatMs = 1000;
 constexpr size_t kGcodeLen = 200;
 constexpr const char *kQuery =
@@ -398,9 +396,11 @@ String infoStatusScript(const String &name, const String &address, const char *s
 }
 
 void postTelemetry(HTTPClient &http, TelemetryPost &post, const char *field, const String &script) {
-  const uint32_t interval = post.failed ? kStatusRetryMs : kPollMs;
+  const uint32_t interval = post.failed ? link_cfg.post_retry_ms : link_cfg.poll_interval_ms;
   if (millis() - post.last_ms < interval) return;
-  const int code = postGcode(http, script.c_str(), kStatusTimeoutMs);
+  // The Moonraker task owns both telemetry posts. This call returns after HTTP cleanup,
+  // so the next post cannot overlap this one on the feeder.
+  const int code = postGcode(http, script.c_str(), link_cfg.post_timeout_ms);
   post.last_ms = millis();
   if (code != 200 && !post.failed) {
     logbuf::logf("%s: PBF_SET %s update for %s failed (HTTP %d)", pname(),
@@ -513,7 +513,7 @@ void task(void *) {
   HTTPClient http;
   http.setReuse(true);
   HTTPClient status_http;
-  status_http.setConnectTimeout(kStatusTimeoutMs);
+  status_http.setConnectTimeout(kStatusConnectTimeoutMs);
   for (;;) {
     Link cfg = settings::link();
     const bool printer_changed = cfg.host != link_cfg.host || cfg.port != link_cfg.port;
@@ -534,12 +534,12 @@ void task(void *) {
       info_variable = cfg.macro_link_name + "_info";
       sensor_post = TelemetryPost();
       info_post = TelemetryPost();
-      sensor_post.last_ms = info_post.last_ms = millis() - kPollMs;
+      sensor_post.last_ms = info_post.last_ms = millis() - cfg.poll_interval_ms;
       updateRemoteHub(JsonObjectConst());
     }
     link_cfg = std::move(cfg);
     const bool macro_link = !link_cfg.macro_link_name.isEmpty();
-    const bool read_remote_hub = macro_link && !physicalHubConnected();
+    const bool read_remote_hub = macro_link && !link_cfg.direct_hub && !physicalHubConnected();
     if (!read_remote_hub && !remote_hub_source.isEmpty()) updateRemoteHub(JsonObjectConst());
     if (!link_cfg.enabled || link_cfg.host.isEmpty() || WiFi.status() != WL_CONNECTED) {
       if (macro_link) {
@@ -583,7 +583,7 @@ void task(void *) {
       }
       if (!selected || !active_confirmed) {
         probed = false;  // legacy object discovery resumes only when selected
-        vTaskDelay(pdMS_TO_TICKS(kPollMs));
+        vTaskDelay(pdMS_TO_TICKS(link_cfg.poll_interval_ms));
         continue;
       }
     } else {
@@ -622,7 +622,7 @@ void task(void *) {
       was_fresh = fresh;
       if (fresh) probed = false;  // Klipper may have restarted with a different config
     }
-    vTaskDelay(pdMS_TO_TICKS(ok ? kPollMs : 1000));
+    vTaskDelay(pdMS_TO_TICKS(ok ? link_cfg.poll_interval_ms : 1000));
   }
 }
 
@@ -677,7 +677,8 @@ void reportActionState(const char *state) {
 
 hub::State remoteHubState() {
   const Settings &cfg = settings::get();
-  if (!cfg.macro_link_enabled || !cfg.k1_enabled || physicalHubConnected()) {
+  if (!cfg.macro_link_enabled || !cfg.k1_enabled || !cfg.remote_hub_address.isEmpty() ||
+      physicalHubConnected()) {
     return hub::State::kUnavailable;
   }
   xSemaphoreTake(lock, portMAX_DELAY);

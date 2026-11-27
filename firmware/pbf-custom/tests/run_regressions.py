@@ -36,7 +36,8 @@ def functions(file, signatures):
 with tempfile.TemporaryDirectory(prefix="pbf-regressions-") as directory:
     build = Path(directory)
     settings = functions("settings.cpp", [
-        "template <typename T>\nT clampValue", "bool assignFeederName(", "void sanitize(Settings &s)",
+        "template <typename T>\nT clampValue", "bool assignFeederName(", "bool assignRemoteHubAddress(",
+        "void sanitize(Settings &s)",
         "template <typename T>\nbool assignInteger", "bool assignSteps(",
         "bool applyValue(", "bool validate(", "bool set(",
     ])

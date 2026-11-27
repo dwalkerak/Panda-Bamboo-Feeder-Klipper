@@ -15,6 +15,7 @@
 #include "moonraker.h"
 #include "motor.h"
 #include "net.h"
+#include "peer_hub.h"
 #include "settings.h"
 #include "stats.h"
 #include "ui.h"
@@ -103,6 +104,7 @@ void setup() {
   stats::begin();
   feeder::begin();
   net::begin();
+  peer_hub::begin();
   moonraker::begin();
   if (settings::get().buzzer) io::beep(1, 60, 0);
 }

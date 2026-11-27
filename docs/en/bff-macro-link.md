@@ -112,9 +112,13 @@ All six fields start as `None`. Both hub fields are `None` in Jinja (JSON `null`
 
 ### Sharing a physical hub with another feeder
 
-Install the macros above and use the new firmware on the feeder with the physical hub and on each receiving feeder. With Macro Link enabled, the physical feeder adds a changing `hub_sample` to its report about once a second, including while unselected. The macros copy the sample into `hub_sensors` together with the two sensor states and the name of the reporting feeder.
+For direct sharing, enter the physical hub feeder's IPv4 address under **Settings → BFF: Bamboo Force Feeder → Remote hub feeder address** on the receiving feeder. For example, enter `192.168.1.96` on `192.168.1.97` if `.96` has the physical hub. Both feeders need firmware that identifies the hub source in `/api/status`.
 
-A feeder requests the shared readings only while its physical hub is disconnected. Connecting a physical hub clears any cached remote reading, and the feeder uses only its local sensors. A feeder without a physical hub displays shared readings after it sees the sample change. After two seconds without a change, the Hub and Ext indicators disappear and the feeder's `/api/status` reports `hub: null`. The API's `hub_source` is `local`, `remote`, or `none`. `hub_connected` describes the physical connection on that feeder.
+The receiving feeder requests the source feeder's `/api/status` on its own task, with a 200 ms delay between requests. It accepts readings from a physical hub and refreshes the two-second timer on every valid response. A direct peer address takes precedence over the Klipper hub relay. Direct polling works without a Moonraker connection.
+
+With the address blank, the feeder can receive shared readings through Macro Link. Install the macros above on Klipper. The physical feeder adds a changing `hub_sample` to its report about once a second, including while unselected. The macros copy the sample into `hub_sensors` together with the two sensor states and the name of the reporting feeder.
+
+A feeder requests shared readings only while its physical hub is disconnected. Connecting a physical hub clears cached remote readings. For the Klipper relay, a sample change refreshes the two-second timer. When the timer expires, the Hub and Ext indicators disappear and the feeder's `/api/status` reports `hub: null`. The API's `hub_source` is `local`, `remote`, or `none`. `hub_connected` describes the physical connection on that feeder.
 
 The Hub feed-distance reset and unload-stop settings work with fresh remote Hub Main readings. A physical hub takes priority when a move starts. A disconnect, expired reading, or switch between local and remote cancels any pending Hub Main trigger for that move. An extra retraction already started after a confirmed Hub Main edge finishes within its configured distance and remains subject to the armed IN2 stop.
 
@@ -127,13 +131,13 @@ With the [G-Code Shell Command extension](https://github.com/dw-0/kiauh/blob/mas
 set -eu
 
 if [ "$#" -lt 2 ]; then
-    echo "Usage: pbf-action.sh <IPv4 address> <load|unload|jog> [mm]" >&2
+    echo "Usage: pbf-action.sh <IPv4 address> <load|unload|jog|free> [mm]" >&2
     exit 2
 fi
 
 action=$2
 case "$action:$#" in
-    load:2|unload:2|jog:3) ;;
+    load:2|unload:2|jog:3|free:2) ;;
     *) echo "Invalid feeder action or argument count: $action" >&2; exit 2 ;;
 esac
 
@@ -203,7 +207,7 @@ gcode:
 
     {% if not name %}
         {action_raise_error("No feeder selected")}
-    {% elif action not in ('load', 'unload', 'jog') %}
+    {% elif action not in ('load', 'unload', 'jog', 'free') %}
         {action_raise_error("Unknown feeder action: " ~ action)}
     {% elif info.active is not sameas true %}
         {action_raise_error("Feeder " ~ name ~ " is not selected and active")}
@@ -221,3 +225,15 @@ gcode:
 ```
 
 Use `PBF_MOVE MM=25` to feed 25 mm or `PBF_MOVE MM=-10` to retract 10 mm. This uses the feeder's jog action, which requests a fixed motor travel instead of running a full load or unload. `PBF_LOAD`, `PBF_UNLOAD`, and `PBF_MOVE` all use the selected feeder once it reports `active: True`. Remove `NAME` from older calls to these action macros. The HTTP response arrives independently of the motor completing the move.
+
+## Coordinated load and unload
+
+For a complete filament change, replace the basic `PBF_LOAD` and `PBF_UNLOAD` sections with the versions in [`pbf-filament-change.cfg`](pbf-filament-change.cfg). Keep `_PBF_ACTION`, `PBF_MOVE`, and the other Macro Link definitions. When updating an existing setup, add `free` to the action allowlist in both `_PBF_ACTION` and `pbf-action.sh`, as shown above.
+
+Run the sequence with the printer idle or paused and the active extruder already at an appropriate temperature. The macros preserve extrusion and speed settings around their moves.
+
+- **`PBF_LOAD`** tells the selected feeder to load. A delayed macro waits for `LOADING` and then `READY` with filament at the gear before feeding the printer extruder. The initial engagement setting is 10 mm at 5 mm/s. Override it with `PBF_LOAD MM=10 SPEED=5` or adjust the defaults in `_PBF_CHANGE`.
+- **`PBF_UNLOAD`** releases the selected feeder's gear and waits for `FREE`. It pushes 10 mm at 5 mm/s, waits 500 ms, pulls 25 mm at 5 mm/s, waits 500 ms, and pulls 25 mm at 25 mm/s three times. Use `PBF_UNLOAD PULLS=4` for four pulls. After those moves finish, it starts the feeder unload and attempts two additional 50 mm printer retracts at 25 mm/s. Each requires the feeder to still report `UNLOADING`. The feeder's release timeout must cover the tip-shaping sequence.
+- **`PBF_UNLOAD RUNOUT=1`** can request one additional feeder unload when `variable_second_unload_on_runout` is enabled. Enable this option for a feeder configured to stop at Hub Main. If the first pass reports `STAGED`, the gear still has filament, and the reported Hub Main is clear, the second pass runs the feeder alone. The feeder's IN2 and unload settings determine how far back it retracts.
+
+The monitor uses the selected feeder's Klipper telemetry. It stops the macro sequence on timeout, feeder error, a selection change, or a cold or changed extruder. A move already started on the feeder continues under its firmware controls. Use the feeder's Stop control if it needs to stop immediately. An operation that begins and ends between telemetry reports can time out, and the macros leave a paused print for the operator to resume.
