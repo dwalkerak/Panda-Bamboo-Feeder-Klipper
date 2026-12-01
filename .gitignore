@@ -26,6 +26,10 @@
 !/docs/en/tip-forming-generic.md
 !/docs/en/bff-macro-link.md
 !/docs/en/pbf-action.sh
+!/docs/images/
+/docs/images/*
+!/docs/images/setup.jpg
+!/docs/images/screen.jpg
 
 !/firmware/
 /firmware/*
