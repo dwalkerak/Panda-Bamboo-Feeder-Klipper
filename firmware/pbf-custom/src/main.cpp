@@ -1,10 +1,10 @@
 // Panda Bamboo Feeder custom firmware (for any Klipper printer with Moonraker)
 //
 // Buffer / load-assist only, no 5-way hub. Keys: UP = load / feed, BACK = unload,
-// hold a key = jog, both keys 1 s = settings menu.
+// hold a key = move filament, both keys 1 s = settings menu.
 //
 // Serial console (115200 baud, one command per line):
-//   help | status | set <name> <value> | defaults | load | unload | stop | jog <mm>
+//   help | status | set <name> <value> | defaults | load | unload | stop | move <mm>
 //   ptest (pressure test) | btest (buffer test) | fulltest (both) | beep | verbose on|off | reboot
 #include <Arduino.h>
 
@@ -25,8 +25,8 @@ namespace {
 String line;
 
 void printHelp() {
-  Serial.println("commands: help status set <name> <value> defaults load unload stop jog <mm>");
-  Serial.println("          ptest btest fulltest beep free grip verbose on|off reboot");
+  Serial.println("commands: help status set <name> <value> defaults load unload stop move <mm>");
+  Serial.println("          ptest btest fulltest beep free follow grip verbose on|off reboot");
   Serial.println("settings: pressure buzzer steps_mm preload_mm load_mm stuck_mm idle_release");
   Serial.println("          invert_dir load_speed buffer_speed unload_speed stop_unload_at_in2");
   Serial.println("          standby standby_min");
@@ -60,8 +60,9 @@ void handleCommand(String cmd) {
   else if (word == "unload") feeder::cmdUnload();
   else if (word == "stop") feeder::cmdStop();
   else if (word == "free") feeder::cmdFree(true);
+  else if (word == "follow") Serial.println(feeder::cmdFollow());
   else if (word == "grip") feeder::cmdFree(false);
-  else if (word == "jog") feeder::cmdJog(rest.toFloat());
+  else if (word == "move") feeder::cmdMove(rest.toFloat());
   else if (word == "ptest") feeder::cmdPressureTest();
   else if (word == "btest") feeder::cmdBufferTest();
   else if (word == "fulltest") feeder::cmdFullTest();

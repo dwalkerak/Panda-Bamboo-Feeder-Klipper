@@ -424,7 +424,7 @@ let actTimer;
 function actMsg(t){$('#actmsg').textContent=t;clearTimeout(actTimer);actTimer=setTimeout(()=>$('#actmsg').textContent='',2500)}
 document.querySelectorAll('[data-cmd]').forEach(b=>b.onclick=async()=>{
   if(b.dataset.confirm&&!confirm(b.dataset.confirm))return;
-  try{const r=await post('/api/action',{cmd:b.dataset.cmd,mm:b.dataset.mm||0});actMsg((r.ok?L('已送出：','Sent: '):L('失敗：','Failed: '))+b.textContent)}
+  try{const r=await post('/api/action',{cmd:b.dataset.cmd,mm:b.dataset.mm||0});actMsg(r.reason||((r.ok?L('已送出：','Sent: '):L('失敗：','Failed: '))+b.textContent))}
   catch(e){actMsg(L('送出失敗：連線中斷','Not sent: connection lost'))}
   refresh();
 });
@@ -500,7 +500,7 @@ api_key:'<b>Leave it empty</b> normally. Enter the Moonraker API key only when t
 sensor:'The switch sensor that tells whether the filament has reached the %P extruder. It drives “Stop loading at the extruder” and, when not printing, the rule “no top-ups while the extruder is empty”. Pick the one at the toolhead or extruder; a runout sensor next to the spool gives wrong answers. “Auto” prefers sensors named toolhead, extruder and the like.',
 nofeed_mm:'While printing, if %P extrudes this much and the feeder never tops up, it alarms like a jam (pausing and notifying as set). It means the filament is not coming through the feeder: the extruder slips, a refill did not join, or the carriage sensor is broken. Set 0 when you print without the buffer on purpose.',
 extruder_extra_mm:'With “Stop loading at the extruder” on, the feeder feeds this much more after the sensor sees the filament, and the load distance becomes a limit. About 10 mm when the sensor sits at the extruder; for a sensor far from it (next to the spool, say) enter that tube length.',
-lock_move_distance:'Unticked, a load that reaches the sensor recalibrates “Feed distance”, and full unloads learn their length. Ticked, only the two distances under Controls are used, and a full unload is limited by “Retract distance”. Tick it once the distances are right and should stay that way.',
+lock_move_distance:'Unticked, a load that reaches the sensor recalibrates “Feed distance”, and full unloads learn their length. The full-unload limit is at least “Retract distance”. Ticked, only the two distances under Controls are used, and a full unload is limited by “Retract distance”. Tick it once the distances are right and should stay that way.',
 stop_unload_at_in2:'Experimental filament capture: stop the feeder motor immediately when IN2 changes to empty during an unload. Unticked keeps the original behaviour, which retracts 15 mm farther so the filament clears the gear completely.',
 feed_distance_from_hub_main:'If a local or fresh virtual Hub Main starts empty and detects filament before the feed finishes, reset the distance counter once and feed the requested distance from there. If Hub Main starts occupied, never triggers, or becomes unavailable before the trigger, use the original distance. The extruder stop still applies.',
 stop_unload_at_hub_main:'Arms if a local or fresh virtual Hub Main sees filament at the start of the unload. When Hub Main clears, retract the extra distance below, then stop. If the hub becomes unavailable before it clears, return to normal unload behavior. With Stop at IN2 also armed, IN2 clearing before or together with Hub Main stops the motor with an error. Once Hub Main has cleared, IN2 can end the extra retraction early.',
@@ -525,7 +525,7 @@ api_key:'平常<b>留空</b>。只有狀態列顯示「被拒絕（要 API key�
 sensor:'用來判斷耗材有沒有到 %P 擠出機的開關式感測器，影響「進料到擠出機自動停」，以及沒在列印時「擠出機沒料就不輔助進料」的判斷。要選噴頭／擠出機上的那顆，選到料架旁的斷料感測器會判斷錯誤。「自動」會優先挑名稱含 toolhead、extruder 等字的感測器。',
 nofeed_mm:'列印中 %P 擠出了這麼多，喂竹器卻一次都沒輔助進料，就當成卡料警報（依設定暫停列印並推播）。代表料不是從喂竹器來的：擠出機打滑、續料沒接上、或活動件感測器壞了。刻意不經過緩衝列印時設 0。',
 extruder_extra_mm:'「進料到擠出機自動停」開著時，感測器偵測到料後再送這麼多才停，原本的進料距離變成上限。感測器就在擠出機上時約 10mm；感測器離擠出機比較遠（例如裝在料架旁）就填那段管長。',
-lock_move_distance:'不勾時，進料碰到感測器會自動校準「距離進料」，完整退料也會學習退料長度。勾選後只用操作區填的兩個距離，「退到無料」的上限也直接用「距離退料」。距離量好、不想再被自動改寫時才勾。',
+lock_move_distance:'不勾時，進料碰到感測器會自動校準「距離進料」，完整退料也會學習退料長度。完整退料的上限至少為「距離退料」。勾選後只用操作區填的兩個距離，「退到無料」的上限也直接用「距離退料」。距離量好、不想再被自動改寫時才勾。',
 stop_unload_at_in2:'實驗性保留耗材：退料時 IN2 變成無料就立刻停止馬達。不勾選時維持原本行為，繼續退 15mm，讓耗材完全退出齒輪。',
 feed_distance_from_hub_main:'開始進料時，本機或仍有效的虛擬 Hub Main 若為無料，且在進料完成前偵測到料，就將距離計數歸零一次，從該處重新送出設定距離。開始時已有料、未觸發或觸發前讀值失效時，使用原本的距離。擠出機感測器仍可停止進料。',
 stop_unload_at_hub_main:'開始退料時，本機或仍有效的虛擬 Hub Main 必須有料才啟用。Hub Main 變成無料後，再退下方設定的距離。若變成無料前讀值失效，恢復一般退料。若 IN2 停止功能也已啟用，IN2 比 Hub Main 先變無料或同時變無料會停機報錯。Hub Main 已變無料後，IN2 可提前停止額外退料。',

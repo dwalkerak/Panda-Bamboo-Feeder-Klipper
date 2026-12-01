@@ -10,17 +10,19 @@ void begin();
 void update();  // call from loop()
 
 // Console hooks (same as the keys, but usable over serial)
-void cmdLoad();
-void cmdUnload();
+// Action commands return an empty string when accepted, or the reason for refusal.
+String cmdLoad();
+String cmdUnload();
 void cmdStop();
-void cmdJog(float mm);
+String cmdMove(float mm);
 void cmdFeedDistance(float mm);    // like a load, for an arbitrary distance
 void cmdUnloadDistance(float mm);  // retract at most mm (stops early when the tip leaves the gear)
 void cmdHold(bool feed);           // web "hold" button: call repeatedly while pressed
 void cmdHoldStop();
 // Release the drive gear so the printer can pull the filament itself (tip forming / unload),
 // or grip it again. Normally driven by [gcode_macro PBF] variable "mode" on the printer.
-void cmdFree(bool on);
+String cmdFree(bool on);
+String cmdFollow();
 // Sweeps the pressure levels: the printer consumes a fixed amount at each one and the feeder
 // has to keep the buffer full. Calling it again while it runs stops it.
 void cmdPressureTest();

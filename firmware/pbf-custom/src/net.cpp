@@ -80,6 +80,16 @@ void sendJson(const String &body) {
   server.send(200, "application/json", body);
 }
 
+void sendActionResult(const String &action, const String &refusal) {
+  const bool accepted = refusal.isEmpty();
+  const String reason = accepted ? String("Feeder ") + settings::get().macro_link_name +
+                                       " performing " + action : refusal;
+  String body = accepted ? "{\"accepted\":true,\"reason\":" : "{\"accepted\":false,\"reason\":";
+  logbuf::appendJsonString(body, reason.c_str());
+  body += '}';
+  sendJson(body);
+}
+
 void handleStatus() {
   String o = "{";
   feeder::appendStatusJson(o);
@@ -147,12 +157,19 @@ void handleAction() {
   logbuf::logf("web: action %s", cmd.c_str());
   if (cmd == "feed_dist") feeder::cmdFeedDistance(server.arg("mm").toFloat());
   else if (cmd == "unload_dist") feeder::cmdUnloadDistance(server.arg("mm").toFloat());
-  else if (cmd == "load") feeder::cmdLoad();
-  else if (cmd == "unload") feeder::cmdUnload();
   else if (cmd == "stop") feeder::cmdStop();
-  else if (cmd == "free") feeder::cmdFree(true);
   else if (cmd == "grip") feeder::cmdFree(false);
-  else if (cmd == "jog") feeder::cmdJog(server.arg("mm").toFloat());
+  else if (cmd == "load" || cmd == "unload" || cmd == "free" || cmd == "move" ||
+           cmd == "follow") {
+    String refusal;
+    if (cmd == "load") refusal = feeder::cmdLoad();
+    else if (cmd == "unload") refusal = feeder::cmdUnload();
+    else if (cmd == "free") refusal = feeder::cmdFree(true);
+    else if (cmd == "move") refusal = feeder::cmdMove(server.arg("mm").toFloat());
+    else refusal = feeder::cmdFollow();
+    sendActionResult(cmd, refusal);
+    return;
+  }
   else if (cmd == "ptest") feeder::cmdPressureTest();
   else if (cmd == "btest") feeder::cmdBufferTest();
   else if (cmd == "fulltest") feeder::cmdFullTest();

@@ -122,7 +122,7 @@ bottom) and does not also trigger the "normal use" action further down.
 | State | Any key |
 |---|---|
 | Settings menu open | Goes to the menu (section 5) |
-| STUCK! / ERROR | **Clears the alarm** and returns to normal |
+| STUCK! / ERROR | **Clears the alarm**. With filament at IN2, the feeder returns to STAGED. Press UP again to load or BACK to retract. |
 | FREE (gear released) | Grips again and ends FREE |
 | STANDBY | **Only wakes it** back to READY (the screen is dim, so you cannot see the key hints at that moment). A web page action wakes it and is then carried out |
 | K1 printing (keys locked) | Stops a running action; otherwise a short beep and the screen shows "LOCKED: K1 printing". Keys work normally while the K1 is paused |
@@ -138,7 +138,7 @@ bottom) and does not also trigger the "normal use" action further down.
 | DOWN tap | **Retract distance** (default 600mm); if the tip clears the gear early, retracts 15mm more and stops. Nothing happens when the gear has no filament | Same |
 | DOWN again within 2 s of a DOWN tap | Short press = stop; hold = switch from the distance retract to a held retract | Same |
 | DOWN hold | Retracts as long as you hold (15mm/s) | Same |
-| DOWN double tap | **Unload until empty**: retracts until the tip has cleared the gear, then 15mm more. The limit is **the measured unload length + 20mm** ("Unload limit" in section 10); if the tip is still in the gear at the limit, it reports `tip stuck` (section 8) | Same |
+| DOWN double tap | **Unload until empty**: retracts until the tip has cleared the gear, then 15mm more. The limit is at least the configured **Retract distance** and can be increased by the learned or estimated path length (section 10). If the tip is still in the gear at the limit, it reports `tip stuck` (section 8) | Same |
 | Both keys for 1 s | Opens the settings menu; not while printing or paused, while the motor turns, or during a test | Same |
 
 - From v0.11.4, **the short UP press that stops an action also counts as the first tap of a double tap**;
@@ -190,7 +190,7 @@ Pressing DOWN on Exit, or both keys for 1 s again, leaves the menu and saves.
 | Hold to feed (green) / Hold to retract (orange) | Turns only while your finger is down (20mm per second). In READY, Hold to feed gives at most 20mm |
 | Feed distance [ ] mm | Feeds the distance next to it. The number is **shared with an UP tap** and saved when you change it |
 | Retract distance [ ] mm | Retracts the distance next to it. The number is **shared with a DOWN tap** and saved when you change it |
-| Stop / clear alarm | Stops any action (tests included) and clears alarms |
+| Stop / clear alarm | Stops any action (tests included). Clearing an alarm with filament at IN2 returns the feeder to STAGED. |
 | Release gear / Grip gear | Switches FREE by hand, see 9.5. The timeout applies too |
 | Test buzzer | One beep |
 
@@ -507,7 +507,7 @@ the link dropped was "printing", the lock stays (see the table below).
 | Pressure test: no level worked | Not even L10 passed | Check whether the tube is too long, sharply bent or jammed, or the spool drags too much |
 | Pressure test: heat the nozzle first | The nozzle is not hot, and Klipper does not allow extrusion | Heat the nozzle to the filament's temperature first |
 | ERROR: tip stuck: XXXmm pulled, still in the gear | Unload until empty reached its limit (measured unload length + 20mm) and the tail is still in the gear. Usually a bulge from tip forming catches, or the load/unload current is too low; or this unload needed 20mm or more beyond the last measured length | Pull the filament by hand to help it out, or press any key to clear and double-tap DOWN again; if it happens often, raise the load/unload current level |
-| ERROR: fed XXXmm, K1 never saw the filament | A load fed the whole distance and the K1 toolhead sensor never reacted. The filament may be bent, stuck halfway, or not in the sensor | Check the path by hand, fix it and load again. Only a "full load" reports this; a distance jog does not |
+| ERROR: fed XXXmm, K1 never saw the filament | A load fed the whole distance and the K1 toolhead sensor never reacted. The filament may be bent, stuck halfway, or not in the sensor | Check the path by hand, fix it and load again. Only a "full load" reports this; a fixed-distance move does not |
 | NO POWER | No 24V | Connect the power supply; the driver chip is set up again automatically once power returns |
 | RUNOUT | Filament used up, the tail has left the gear | Normal state; the K1's runout handling takes over; inserting new filament makes the feeder grip it automatically |
 
@@ -814,7 +814,7 @@ change them; the other fields need "Save settings".
 | Preload length | 100mm | 0–300 | Length fed automatically once the gear grips |
 | Feed distance | 500mm | 1–10000 | UP tap / web Feed distance. Calibrated automatically when a load reaches the filament sensor (7.4) |
 | Retract distance | 600mm | 1–10000 | DOWN tap / web Retract distance |
-| Unload limit (measured) | Auto | — | The distance limit of "unload until empty" (DOWN double tap, serial `unload`). **Updated automatically after a successful unload until empty from READY**: the distance the tip actually needed to clear the gear **+ 20mm** (×1.3 up to v0.11.4). Once the tip has cleared the gear, the last 15mm are always finished, regardless of the limit. Until measured, it is estimated as "preload + feed distance + 300mm"; with "Lock load/unload distances" on, "Retract distance" is used directly |
+| Unload limit (measured) | Auto | — | The distance limit of "unload until empty" (DOWN double tap, serial `unload`). **Updated automatically after a successful unload until empty from READY**: the distance the tip actually needed to clear the gear **+ 20mm** (×1.3 up to v0.11.4). Once the tip has cleared the gear, the last 15mm are always finished, regardless of the limit. Until measured, it is estimated as "preload + feed distance + 300mm". The effective limit is at least the configured "Retract distance". With "Lock load/unload distances" on, that setting is the limit |
 | Jam length | 80mm | 30–500 | If a top-up goes past this length and the carriage is still home (not pushed out), it alarms. Within 3 minutes after a preload the path length is added (manual refill) |
 | No-feed alarm after this much extrusion | 100mm | 0, 30–2000 | See 7.5. 0 = off |
 | Buffer parking amount | 8mm | 0–25 | How much more is fed after the carriage leaves home; decides where the buffer normally parks (7.3). The limit is 25 to allow measuring the travel; for real use stay within the recommended value |
@@ -953,6 +953,6 @@ The "Clear statistics" button (red, asks for confirmation first) resets it at an
 
 ## Appendix: serial commands (USB, 115200 baud)
 
-`help`, `status`, `set <name> <value>`, `defaults`, `load`, `unload`, `stop`, `jog <mm>`, `ptest`, `btest` (buffer travel test), `fulltest` (full test), `beep`, `free`, `grip`, `verbose on|off`, `reboot`
+`help`, `status`, `set <name> <value>`, `defaults`, `load`, `unload`, `stop`, `move <mm>`, `ptest`, `btest` (buffer travel test), `fulltest` (full test), `beep`, `free`, `follow`, `grip`, `verbose on|off`, `reboot`
 
 Setting names: `pressure buzzer steps_mm preload_mm load_mm unload_mm lock_move_distance stuck_mm idle_release invert_dir load_speed buffer_speed unload_speed standby standby_min brightness brightness_ready brightness_active k1_enabled printer_name printer_host printer_port api_key sensor lock_printing pause_on_stuck stop_at_extruder extruder_extra_mm retract_sync notify_runout hold_ma move_level full_when_displaced overfeed_mm ptest_temp path_margin_mm free_on_unload free_timeout_s free_on_retract free_retract_mm`

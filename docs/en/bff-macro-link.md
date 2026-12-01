@@ -124,53 +124,7 @@ The Hub feed-distance reset and unload-stop settings work with fresh remote Hub 
 
 ## Sending commands from Klipper
 
-With the [G-Code Shell Command extension](https://github.com/dw-0/kiauh/blob/master/docs/gcode_shell_command.md) installed, Klipper can send commands to the feeder's HTTP API. Install this script on the Klipper host as `pbf-action.sh` and set the absolute path in the Klipper config below.
-
-```sh
-#!/bin/sh
-set -eu
-
-if [ "$#" -lt 2 ]; then
-    echo "Usage: pbf-action.sh <IPv4 address> <load|unload|jog|free> [mm]" >&2
-    exit 2
-fi
-
-action=$2
-case "$action:$#" in
-    load:2|unload:2|jog:3|free:2) ;;
-    *) echo "Invalid feeder action or argument count: $action" >&2; exit 2 ;;
-esac
-
-address=$(python3 - "$1" "$action" "${3-}" <<'PY'
-import ipaddress
-import sys
-
-try:
-    address = ipaddress.IPv4Address(sys.argv[1])
-except ValueError:
-    sys.exit("Invalid feeder IPv4 address")
-
-if sys.argv[2] == "jog":
-    try:
-        mm = float(sys.argv[3])
-    except ValueError:
-        sys.exit("MM must be a number")
-    if not -10000 <= mm <= 10000 or mm == 0:
-        sys.exit("MM must be nonzero and between -10000 and 10000")
-
-print(address)
-PY
-)
-
-if [ "$action" = jog ]; then
-    set -- --data-urlencode "mm=$3"
-else
-    set --
-fi
-
-exec curl --fail --silent --show-error --max-time 3 \
-    --data "cmd=$action" "$@" "http://$address/api/action"
-```
+With the [G-Code Shell Command extension](https://github.com/dw-0/kiauh/blob/master/docs/gcode_shell_command.md) installed, Klipper can send commands to the feeder's HTTP API. Install [pbf-action.sh](pbf-action.sh) on the Klipper host and set its absolute path in the config below.
 
 Replace the old `_PBF_MOVE` helper with `_PBF_ACTION`, and update the load and unload wrappers at the same time.
 
@@ -191,10 +145,10 @@ gcode:
     _PBF_ACTION ACTION=unload
 
 [gcode_macro PBF_MOVE]
-description: Jog the selected feeder by a signed number of millimeters
+description: Move filament a signed distance in millimeters on the selected feeder
 gcode:
     {% set mm = params.MM|default('')|float(none) %}
-    _PBF_ACTION ACTION=jog MM={mm}
+    _PBF_ACTION ACTION=move MM={mm}
 
 [gcode_macro _PBF_ACTION]
 gcode:
@@ -207,13 +161,13 @@ gcode:
 
     {% if not name %}
         {action_raise_error("No feeder selected")}
-    {% elif action not in ('load', 'unload', 'jog', 'free') %}
+    {% elif action not in ('load', 'unload', 'move', 'free', 'follow', 'stop') %}
         {action_raise_error("Unknown feeder action: " ~ action)}
     {% elif info.active is not sameas true %}
         {action_raise_error("Feeder " ~ name ~ " is not selected and active")}
     {% elif not address %}
         {action_raise_error("No address reported by feeder " ~ name)}
-    {% elif action == 'jog' %}
+    {% elif action == 'move' %}
         {% if mm is none or mm == 0 or not (-10000 <= mm <= 10000) %}
             {action_raise_error("PBF_MOVE requires nonzero MM between -10000 and 10000")}
         {% else %}
@@ -224,16 +178,10 @@ gcode:
     {% endif %}
 ```
 
-Use `PBF_MOVE MM=25` to feed 25 mm or `PBF_MOVE MM=-10` to retract 10 mm. This uses the feeder's jog action, which requests a fixed motor travel instead of running a full load or unload. `PBF_LOAD`, `PBF_UNLOAD`, and `PBF_MOVE` all use the selected feeder once it reports `active: True`. Remove `NAME` from older calls to these action macros. The HTTP response arrives independently of the motor completing the move.
+Use `PBF_MOVE MM=25` to feed 25 mm or `PBF_MOVE MM=-10` to retract 10 mm. Both call `ACTION=move` to request a fixed-distance move. `PBF_LOAD`, `PBF_UNLOAD`, and `PBF_MOVE` all use the selected feeder once it reports `active: True`. Remove `NAME` from older calls to these action macros. The feeder returns HTTP 200 with `accepted` and `reason` for load, unload, move, gear release, and follow. The script prints the reason for either acceptance or refusal. If the HTTP request fails or the response is invalid, the script prints `Unable to communicate with the Feeder.`. A refusal or communication failure exits with status 1. Update the script and feeder firmware together. An accepted full load or unload continues under feeder control if Moonraker goes offline or the feeder is deselected. The load uses its configured distance if printer sensor data becomes unavailable.
 
-## Coordinated load and unload
+### Following the printer extruder
 
-For a complete filament change, replace the basic `PBF_LOAD` and `PBF_UNLOAD` sections with the versions in [`pbf-filament-change.cfg`](pbf-filament-change.cfg). Keep `_PBF_ACTION`, `PBF_MOVE`, and the other Macro Link definitions. When updating an existing setup, add `free` to the action allowlist in both `_PBF_ACTION` and `pbf-action.sh`, as shown above.
+Run `_PBF_ACTION ACTION=follow` to arm bidirectional tracking on the selected feeder for up to 60 seconds. Start with filament at IN2 and the printer idle or paused. The feeder grips the gear if it was in FREE, then waits for fresh Moonraker extruder motion. Its motor runs only while the extruder is moving, and buffer top-ups are suspended while the command is armed.
 
-Run the sequence with the printer idle or paused and the active extruder already at an appropriate temperature. The macros preserve extrusion and speed settings around their moves.
-
-- **`PBF_LOAD`** tells the selected feeder to load. A delayed macro waits for `LOADING` and then `READY` with filament at the gear before feeding the printer extruder. The initial engagement setting is 10 mm at 5 mm/s. Override it with `PBF_LOAD MM=10 SPEED=5` or adjust the defaults in `_PBF_CHANGE`.
-- **`PBF_UNLOAD`** releases the selected feeder's gear and waits for `FREE`. It pushes 10 mm at 5 mm/s, waits 500 ms, pulls 25 mm at 5 mm/s, waits 500 ms, and pulls 25 mm at 25 mm/s three times. Use `PBF_UNLOAD PULLS=4` for four pulls. After those moves finish, it starts the feeder unload and attempts two additional 50 mm printer retracts at 25 mm/s. Each requires the feeder to still report `UNLOADING`. The feeder's release timeout must cover the tip-shaping sequence.
-- **`PBF_UNLOAD RUNOUT=1`** can request one additional feeder unload when `variable_second_unload_on_runout` is enabled. Enable this option for a feeder configured to stop at Hub Main. If the first pass reports `STAGED`, the gear still has filament, and the reported Hub Main is clear, the second pass runs the feeder alone. The feeder's IN2 and unload settings determine how far back it retracts.
-
-The monitor uses the selected feeder's Klipper telemetry. It stops the macro sequence on timeout, feeder error, a selection change, or a cold or changed extruder. A move already started on the feeder continues under its firmware controls. Use the feeder's Stop control if it needs to stop immediately. An operation that begins and ends between telemetry reports can time out, and the macros leave a paused print for the operator to resume.
+Run `_PBF_ACTION ACTION=stop` or use the feeder's Stop control to halt the current feeder action. Stop also disarms Follow. If it clears an alarm while there is filament at IN2, the feeder returns to STAGED so you can choose to load or retract. Follow also ends on stale printer motion data, deselection, loss of filament at IN2, or when the print resumes.

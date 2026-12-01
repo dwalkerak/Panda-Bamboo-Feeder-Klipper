@@ -48,6 +48,7 @@ void acknowledgeIdle(uint32_t generation) {
   moving_at_idle_ack = motor::isMoving();
 }
 #include "moonraker_under_test.inc"
+bool automationAllowed() { return automationAllowed(snapshot()); }
 }
 namespace stats {
 int unload_jams = 0;
@@ -68,9 +69,9 @@ void stop() { moving = false; }
 void halt() { moving = false; }
 void setCurrentMa(uint16_t, uint16_t) {}
 float moveDistanceMm() { return 10; }
-void run(Dir, float) { moving = true; }
 int moves = 0;
 Dir move_dir = Dir::kFeed;
+void run(Dir dir, float) { move_dir = dir; moving = true; }
 float move_mm = 0, move_speed = 0;
 void moveMm(Dir dir, float mm, float speed) {
   ++moves; move_dir = dir; move_mm = mm; move_speed = speed; moving = true;
@@ -87,7 +88,8 @@ KeyEvent nextKey() {
   auto e = events.front(); events.erase(events.begin()); return e;
 }
 void beep(uint8_t, uint16_t, uint16_t) {}
-void alarm(bool) {}
+bool alarm_active = false;
+void alarm(bool active) { alarm_active = active; }
 bool keyUpDown() { return false; }
 bool keyBackDown() { return false; }
 }
@@ -109,7 +111,7 @@ PtestPhase ptest_phase = PtestPhase::kOff;
 BtestPhase btest_phase = BtestPhase::kOff;
 String ptest_msg, btest_msg, message;
 float ptest_old_target = 0;
-bool full_test = false, jogging = false, free_blocked = true;
+bool full_test = false, manual_hold = false, free_blocked = true;
 bool free_from_k1 = false, free_from_retract = false;
 bool up_click_pending = false, back_click_pending = false;
 bool up_stop_press = false, up_click_stopped = false;
@@ -117,9 +119,13 @@ bool swallow_up = false, swallow_back = false, web_hold = false, web_hold_refuse
 bool unload_from_click = false, back_convert_pending = false, follow_blocked_by_key = false;
 uint32_t up_click_ms = 0, back_click_ms = 0, unload_click_ms = 0;
 constexpr uint32_t kDoubleClickMs = 450, kClickToHoldMs = 2000;
-constexpr uint32_t kFollowMaxAgeMs = 700;
+constexpr uint32_t kFollowMaxAgeMs = 700, kFollowCommandTimeoutMs = 60000;
+bool follow_command_armed = false;
+uint32_t follow_command_started_ms = 0;
+float follow_recent_mm = 0;
 constexpr float kFollowStartMmS = 3, kFollowMaxSpeed = 60;
 using motor::Dir;
+using std::max;
 using std::min;
 State follow_return = State::kReady;
 float follow_start_pos = 0;
@@ -146,12 +152,12 @@ void enterAlarm(State s, const String &msg) { enter(s, msg); }
 void settle() { enter(io::value.in2 ? State::kReady : State::kEmpty); }
 void exitStandby(const String &) { enter(State::kReady); }
 int loads = 0, unloads = 0, holds = 0;
-bool distance_move_from_key = false;
+bool distance_move_is_local = false;
 void startLoad(float, bool, bool from_key = false) {
-  ++loads; state = State::kLoading; motor::moving = true; distance_move_from_key = from_key;
+  ++loads; state = State::kLoading; motor::moving = true; distance_move_is_local = from_key;
 }
 void startUnload(float, bool, bool from_key = false) {
-  ++unloads; state = State::kUnloading; motor::moving = true; distance_move_from_key = from_key;
+  ++unloads; state = State::kUnloading; motor::moving = true; distance_move_is_local = from_key;
 }
 io::Sensors prev{};
 constexpr uint32_t kInsertTimeoutMs = 15000;
@@ -159,7 +165,7 @@ uint32_t state_since = 0;
 void startInsert() { state = State::kInserting; motor::moving = true; }
 void startPreload() { state = State::kPreload; motor::moving = true; }
 void preloadDone() {}
-void startKeyHold(bool) { ++holds; jogging = true; motor::moving = true; }
+void startKeyHold(bool) { ++holds; manual_hold = true; motor::moving = true; }
 float test_pos = 0;
 float pos() { return test_pos; }
 float load_start_pos = 0, load_count_start_pos = 0, load_target_mm = 0;
@@ -430,9 +436,9 @@ void resetKeys(State initial) {
   ptest_phase = PtestPhase::kOff;
   btest_phase = BtestPhase::kOff;
   up_click_pending = back_click_pending = up_stop_press = up_click_stopped = false;
-  swallow_up = swallow_back = jogging = web_hold = web_hold_refused = false;
-  unload_from_click = back_convert_pending = follow_blocked_by_key = false;
-  motor::moving = false;
+  swallow_up = swallow_back = manual_hold = web_hold = web_hold_refused = false;
+  unload_from_click = back_convert_pending = follow_blocked_by_key = follow_command_armed = false;
+  motor::moving = io::alarm_active = false;
   follow_return = State::kReady;
   loads = unloads = holds = 0;
   test_now = 10000;
@@ -445,19 +451,118 @@ void upTap() {
   test_now += 100;
 }
 
+void followCommandCases() {
+  resetKeys(State::kStaged);
+  io::value.in2 = true;
+  settings::current.retract_sync = false;
+  moonraker::value = {};
+  check(!cmdFollow().isEmpty() && !motor::moving, "follow requires a live printer link");
+
+  moonraker::value.fresh = moonraker::value.klippy_ready = true;
+  moonraker::value.age_ms = 0;
+  moonraker::value.print_state = moonraker::PrintState::kPrinting;
+  check(!cmdFollow().isEmpty() && !motor::moving, "follow cannot start during a print");
+  moonraker::value.print_state = moonraker::PrintState::kPaused;
+  check(cmdFollow().isEmpty() && follow_command_armed, "follow arms in STAGED while paused");
+  check(serviceFollowCommand(io::value, millis(), true) && !motor::moving && state == State::kStaged,
+        "armed follow waits for extrusion and owns the idle state");
+
+  moonraker::value.extruder_velocity = 10;
+  check(serviceFollowCommand(io::value, millis(), true) && state == State::kFollowing &&
+            motor::moving && motor::move_dir == Dir::kFeed,
+        "follow mirrors positive extrusion without a marker or retract sync");
+
+  moonraker::value.age_ms = kFollowMaxAgeMs + 1;
+  check(serviceFollowCommand(io::value, millis(), true) && !follow_command_armed &&
+            !motor::moving && state == State::kStaged, "stale motion data stops and disarms follow");
+
+  moonraker::value.age_ms = 0;
+  moonraker::value.extruder_velocity = -10;
+  check(cmdFollow().isEmpty() && serviceFollowCommand(io::value, millis(), true) &&
+            motor::moving && motor::move_dir == Dir::kRetract, "follow also mirrors retraction");
+  cmdStop();
+  check(!follow_command_armed && !motor::moving && state == State::kReady,
+        "general Stop halts active follow and settles from the filament sensors");
+
+  startLoad(100, true);
+  cmdStop();
+  check(!motor::moving, "the general Stop command still halts an unrelated load");
+
+  state = State::kStaged;
+  check(cmdFollow().isEmpty(), "follow can be armed again after Stop");
+  check(!serviceFollowCommand(io::value, millis() + kFollowCommandTimeoutMs, true) &&
+            !follow_command_armed && !motor::moving, "an idle follow command automatically expires");
+
+  state = State::kFree;
+  moonraker::value.extruder_velocity = 0;
+  check(cmdFollow().isEmpty() && state == State::kReady, "follow grips a previously released gear");
+  check(!serviceFollowCommand(io::value, millis(), false) && !follow_command_armed,
+        "deselection disarms a waiting follow command");
+
+  state = State::kStaged;
+  check(cmdFollow().isEmpty(), "follow can be armed before a general stop");
+  cmdStop();
+  check(!follow_command_armed && !motor::moving && state == State::kReady,
+        "general Stop clears follow and still settles from the filament sensors");
+}
+
+void alarmRecoveryCases() {
+  using io::KeyEvent;
+  for (State alarm_state : {State::kStuck, State::kError}) {
+    resetKeys(alarm_state);
+    io::alarm_active = true;
+    back_click_pending = back_convert_pending = true;
+    upTap();
+    test_now += kDoubleClickMs + 1;
+    serviceClicks();
+    check(state == State::kStaged && !io::alarm_active && !motor::moving && loads == 0 &&
+              unloads == 0 && !back_click_pending && !back_convert_pending,
+          "first UP tap clears the alarm into STAGED without starting a pending move");
+    upTap();
+    check(loads == 1 && state == State::kLoading, "next UP tap starts a full recovery load");
+
+    resetKeys(alarm_state);
+    io::alarm_active = true;
+    handleKey(KeyEvent::kBackDown);
+    handleKey(KeyEvent::kBackShort);
+    test_now += kDoubleClickMs + 1;
+    serviceClicks();
+    check(state == State::kStaged && !io::alarm_active && !motor::moving && unloads == 0,
+          "first BACK tap clears the alarm into STAGED without moving");
+    handleKey(KeyEvent::kBackDown);
+    handleKey(KeyEvent::kBackShort);
+    test_now += kDoubleClickMs + 1;
+    serviceClicks();
+    check(unloads == 1 && loads == 0 && state == State::kUnloading,
+          "next BACK tap starts a retract rather than a feed");
+
+    resetKeys(alarm_state);
+    io::alarm_active = true;
+    cmdStop();
+    check(state == State::kStaged && !io::alarm_active && !motor::moving,
+          "general Stop clears the same alarm into STAGED");
+  }
+
+  resetKeys(State::kStuck);
+  io::value = {};
+  io::alarm_active = true;
+  cmdStop();
+  check(state == State::kEmpty && !io::alarm_active, "an empty feeder settles after alarm clear");
+}
+
 void keyCases() {
   for (State initial : {State::kLoading, State::kUnloading, State::kFollowing, State::kReady}) {
     for (bool paused : {false, true}) {
       resetKeys(initial);
       if (paused) moonraker::value.print_state = moonraker::PrintState::kPaused;
       motor::moving = true;
-      if (initial == State::kReady) jogging = web_hold = true;
+      if (initial == State::kReady) manual_hold = web_hold = true;
       upTap();
       check(!motor::moving, "first UP press immediately stops a manual move");
       check(up_click_pending && up_click_stopped, "stop click counts toward double UP");
       if (initial == State::kReady) check(web_hold_refused, "old web keep-alive cannot restart stopped move");
       upTap();
-      check(state == State::kStaged && !motor::moving && !jogging && !web_hold,
+      check(state == State::kStaged && !motor::moving && !manual_hold && !web_hold,
             "two UP taps during feed/retract/follow/hold reach STAGED");
       test_now += 1000;
       serviceClicks();
@@ -485,7 +590,7 @@ void keyCases() {
   test_now += 650;
   handleKey(io::KeyEvent::kUpHoldStart);
   handleKey(io::KeyEvent::kUpHoldEnd);
-  check(!up_stop_press && !up_click_pending && holds == 0, "long stopping press cannot count as double click or jog");
+  check(!up_stop_press && !up_click_pending && holds == 0, "long stopping press cannot count as double click or manual hold");
 
   resetKeys(State::kLoading);
   motor::moving = true;
@@ -542,12 +647,19 @@ void unloadTo(float moved, bool in2) {
 
 void unloadCases() {
   settings::current = Settings();
+  settings::get().unload_mm = 300;
   settings::get().unload_measured_mm = 500;
-  check(fullUnloadLimit() == 520, "learned full unload limit is the measured length + 20 mm");
+  check(fullUnloadLimit() == 520, "a longer learned unload includes the 20 mm margin");
+  settings::get().unload_mm = 2000;
+  check(fullUnloadLimit() == 2000, "a short learned unload honors the configured retract distance");
+  settings::get().unload_measured_mm = 2500;
   settings::get().lock_move_distance = true;
-  check(fullUnloadLimit() == settings::get().unload_mm, "locked distances use the unload setting");
+  check(fullUnloadLimit() == 2000, "locked distances use the configured retract distance even when the learned distance is longer");
   settings::get().lock_move_distance = false;
   settings::get().unload_measured_mm = 0;
+  settings::get().load_mm = 100;
+  check(fullUnloadLimit() == 2000, "a short estimated unload honors the configured retract distance");
+  settings::get().unload_mm = 300;
   check(fullUnloadLimit() == settings::get().preload_mm + pathMm() + kUnloadMarginMm,
         "unmeasured path keeps the estimate");
 
@@ -575,6 +687,7 @@ void unloadCases() {
         "tip still in the gear at the limit is a jam");
 
   beginUnload(1000, true, true);
+  settings::get().unload_mm = 450;
   settings::get().unload_measured_mm = 500;
   unloadTo(480, false);
   check(settings::get().unload_measured_mm == 480 && fullUnloadLimit() == 500,
@@ -582,6 +695,7 @@ void unloadCases() {
 
   beginUnload(1000, true, true);
   settings::get().stop_unload_at_in2 = true;
+  settings::get().unload_mm = 450;
   settings::get().unload_measured_mm = 500;
   int saves_before_unload = settings::saves;
   unloadTo(480, false);
@@ -776,7 +890,7 @@ void resetRelax(bool heater_is_off) {
   state = State::kReady;
   ptest_phase = PtestPhase::kOff;
   btest_phase = BtestPhase::kOff;
-  jogging = web_hold = false;
+  manual_hold = web_hold = false;
   motor::moving = false;
   motor::moves = 0;
   heater_off = heater_is_off;
@@ -858,12 +972,12 @@ void relaxCases() {
 
   for (int busy = 0; busy < 4; ++busy) {
     resetRelax(true);
-    jogging = busy == 0;
+    manual_hold = busy == 0;
     web_hold = busy == 1;
     if (busy == 2) ptest_phase = PtestPhase::kHeat;
     motor::moving = busy == 3;
     relaxAt(10000, false, 0);
-    check(motor::moves == 0 && !relaxing, "no relax during jogs, web holds, tests or own moves");
+    check(motor::moves == 0 && !relaxing, "no relax during manual holds, web holds, tests or own moves");
   }
   resetRelax(true);
   relaxAt(10000, true, 0);
@@ -922,7 +1036,7 @@ void macroSelectionCases() {
   settings::current = Settings();
   const uint32_t old_now = test_now;
   state = State::kReady;
-  motor::moving = jogging = web_hold = false;
+  motor::moving = manual_hold = web_hold = false;
   up_click_pending = back_click_pending = swallow_up = swallow_back = false;
   moonraker::Snapshot selection;
   check(!suspendUnselected(selection), "Macro Link off keeps original movement");
@@ -976,18 +1090,51 @@ void macroSelectionCases() {
   motor::moving = false;
   io::events = {io::KeyEvent::kBackHoldStart};
   handleKeys(false);
-  check(suspendUnselected(selection) && motor::moving && jogging,
+  check(suspendUnselected(selection) && motor::moving && manual_hold,
         "a physical hold continues while unselected");
   io::events = {io::KeyEvent::kBackHoldEnd};
   handleKeys(false);
-  check(!motor::moving && !jogging, "releasing the physical button stops the hold");
+  check(!motor::moving && !manual_hold, "releasing the physical button stops the hold");
 
-  startLoad(100, true);
-  check(suspendUnselected(selection) && !motor::moving, "a non-button load halts on deselection");
+  state = State::kStaged;
+  io::value = {true, true, false, false};
+  moonraker::value = selection;
+  check(cmdLoad() == "Feeder is not selected and active in Klipper." &&
+            cmdUnload() == "Feeder is not selected and active in Klipper." && !motor::moving,
+        "an unselected feeder refuses remote load and unload");
+
+  moonraker::value.selection_ready = moonraker::value.fresh = true;
+  state = State::kReady;
+  check(cmdLoad() == "Filament is already at the printer." && !motor::moving, "remote load in READY is ignored like a physical UP tap");
+
+  state = State::kStaged;
+  check(cmdLoad().isEmpty() && state == State::kLoading && motor::moving,
+        "remote load starts the same full load as the UP button");
+  check(suspendUnselected(selection) && state == State::kLoading && motor::moving,
+        "an accepted remote load continues on deselection");
+  acknowledgeLocalIdle(selection);
+  check(moonraker::idle_ack == 0, "remote load delays the idle acknowledgment while moving");
+
   selection.selection_ready = true;
   selection.fresh = false;
-  motor::moving = true;
-  check(suspendUnselected(selection) && !motor::moving, "stale selection stops printer-driven motion");
+  check(suspendUnselected(selection) && state == State::kLoading && motor::moving,
+        "an accepted remote load continues when Moonraker goes stale");
+
+  motor::moving = false;
+  state = State::kReady;
+  check(cmdUnload().isEmpty() && state == State::kUnloading && motor::moving,
+        "remote unload starts a full unload");
+  check(suspendUnselected(selection) && state == State::kUnloading && motor::moving,
+        "an accepted remote unload continues when Moonraker goes stale");
+  selection.selection_ready = false;
+  check(suspendUnselected(selection) && state == State::kUnloading && motor::moving,
+        "an accepted remote unload continues on deselection");
+
+  state = State::kStaged;
+  motor::moving = false;
+  startLoad(100, false);
+  check(suspendUnselected(selection) && !motor::moving,
+        "a remote distance feed still halts on deselection");
   test_now = old_now;
   settings::current = Settings();
 }
@@ -1064,7 +1211,7 @@ void directHubCases() {
 }
 
 int main() {
-  settingsCases(); cleanupCases(); menuCases(); freeCases(); keyCases(); unloadCases();
+  settingsCases(); cleanupCases(); menuCases(); freeCases(); keyCases(); alarmRecoveryCases(); followCommandCases(); unloadCases();
   relaxCases(); holdMessageCases(); hubCases(); hubMotionCases(); macroSelectionCases(); remoteHubCases();
   directHubCases();
   std::cout << "PASS: " << checks

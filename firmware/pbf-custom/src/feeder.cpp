@@ -109,7 +109,7 @@ constexpr uint8_t kRelaxMax = 3;           // per heater-off stretch: the end-of
                                            // head moves can push the carriage out again
 constexpr uint32_t kBoostAfterMs = 1000;
 constexpr float kBoostFactor = 1.5f;
-constexpr float kJogSpeed = 15.0f;
+constexpr float kManualMoveSpeed = 15.0f;
 constexpr float kWebHoldSpeed = 20.0f;
 constexpr float kLoadedHoldMaxMm = 20.0f;  // filament already at the printer: each hold feeds at most this
 constexpr uint32_t kWebHoldTimeoutMs = 600;  // web page re-sends "hold" every 250 ms while pressed
@@ -119,6 +119,7 @@ constexpr uint32_t kActiveBrightMs = 5000;   // bright after buffer feeding from
 constexpr uint32_t kWakeBrightMs = 10000;    // normal brightness after a key press / web action in READY
 constexpr float kFollowStartMmS = 3.0f;    // K1 E motion faster than this: start following it
 constexpr float kFollowStopMmS = 0.5f;
+constexpr uint32_t kFollowCommandTimeoutMs = 60000;
 constexpr uint32_t kFollowMaxAgeMs = 700;  // K1 data older than this: stop following
 constexpr float kFollowMaxSpeed = 60.0f;
 constexpr float kUnloadFollowMm = 20.0f;      // following back this far is an unload, not a retraction
@@ -180,8 +181,8 @@ io::Sensors prev{};
 bool verbose = false;
 bool tail_passed = false;  // spool ran out, tail is between the inlet and the gear
 uint32_t preload_done_ms = 0;  // when the last preload finished, 0 = none since boot
-bool jogging = false;
-bool web_hold = false;         // jog held from the web page, kept alive by repeated requests
+bool manual_hold = false;
+bool web_hold = false;         // move held from the web page, kept alive by repeated requests
 uint32_t web_hold_deadline = 0;
 bool web_hold_refused = false;  // until the button is released
 
@@ -250,7 +251,7 @@ float load_count_start_pos = 0;
 float load_target_mm = 0;
 bool load_hub_pending = false;
 hub::Source load_hub_source = hub::Source::kNone;
-bool distance_move_from_key = false;  // scope the selection bypass to physical controls
+bool distance_move_is_local = false;  // button or accepted full-move command
 bool load_ext_armed = false;    // stop when the K1 toolhead sensor sees the filament
 bool load_ext_prev = false;     // last toolhead sensor reading, for edge detection
 bool load_ext_baseline = false; // a reading has been taken since the load started
@@ -278,6 +279,8 @@ uint32_t standby_busy_ms = 0;   // last time something kept READY from standing 
 bool standby_counting = false;  // nothing does right now, the countdown is running
 
 // following K1 E motion (automatic mode is retract-only; PBF:FOLLOW is bidirectional)
+bool follow_command_armed = false;
+uint32_t follow_command_started_ms = 0;
 State follow_return = State::kReady;
 float follow_start_pos = 0;
 float follow_recent_mm = 0;   // followed in the last few retractions, to spot an unload
@@ -465,7 +468,7 @@ void enter(State s, const String &msg = "") {
   grip_after_free = false;  // exitFree sets it again after its own enter()
 }
 
-// Picks a resting state from the sensors (boot, alarm cleared, driver back).
+// Picks a resting state from the sensors (boot, stop, driver back).
 void settle() {
   const io::Sensors &s = io::sensors();
   if (s.in2) enter(State::kReady);
@@ -473,9 +476,22 @@ void settle() {
   else enter(State::kEmpty);
 }
 
+void clearAlarmAndSettle() {
+  io::alarm(false);
+  if ((state == State::kStuck || state == State::kError) && io::sensors().in2) {
+    // The filament may not have reached the printer. Keep the idle buffer off after a fault.
+    follow_blocked_by_key = true;
+    up_click_pending = up_stop_press = up_click_stopped = false;
+    back_click_pending = back_convert_pending = unload_from_click = false;
+    enter(State::kStaged, "alarm cleared; UP load, BACK retract");
+    return;
+  }
+  settle();
+}
+
 void enterAlarm(State s, const String &msg) {
   motor::release();
-  jogging = false;
+  manual_hold = false;
   io::alarm(true);
   enter(s, msg);
 }
@@ -544,7 +560,7 @@ void heldCarriageTick(const io::Sensors &s) {
          s.buf_rest ? "home" : "out");
   }
   // Our own moves (FOLLOW, keys) move the carriage too: start a new baseline after them.
-  if (motor::isMoving() || jogging) {
+  if (motor::isMoving() || manual_hold) {
     held_known = false;
     return;
   }
@@ -609,7 +625,7 @@ void relaxTick(const io::Sensors &s, uint32_t now) {
     return;
   }
   if (!cold) relax_count = 0;
-  if (!cold || bufferEmpty(s) || motor::isMoving() || jogging || web_hold || testActive() ||
+  if (!cold || bufferEmpty(s) || motor::isMoving() || manual_hold || web_hold || testActive() ||
       relax_count >= kRelaxMax) {
     relax_wait_ms = now;
     return;
@@ -764,9 +780,9 @@ void resetLoadAtHub() {
   logf("load: Hub Main detected filament, restarting the distance count");
 }
 
-void startLoad(float mm, bool full, bool from_key = false) {
+void startLoad(float mm, bool full, bool continue_locally = false) {
   applyMovePressure();
-  distance_move_from_key = from_key;
+  distance_move_is_local = continue_locally;
   load_full = full;
   load_start_pos = pos();
   load_target_mm = mm;
@@ -803,9 +819,9 @@ void armHubUnload() {
 }
 
 // Pulls the filament back until a configured stop, or for at most `limit_mm` before the stop.
-void startUnload(float limit_mm, bool full, bool from_key = false) {
+void startUnload(float limit_mm, bool full, bool continue_locally = false) {
   applyMovePressure();
-  distance_move_from_key = from_key;
+  distance_move_is_local = continue_locally;
   unload_full = full;
   // Only a full unload that starts at the printer measures the whole path.
   moonraker::Snapshot k1 = moonraker::snapshot();
@@ -829,11 +845,12 @@ float pathMm() {
 }
 
 float fullUnloadLimit() {
-  if (cfg().lock_move_distance) return cfg().unload_mm;
-  if (cfg().unload_measured_mm) {
-    return cfg().unload_measured_mm + kUnloadLearnExtraMm;
-  }
-  return cfg().preload_mm + pathMm() + kUnloadMarginMm;
+  const float configured = cfg().unload_mm;
+  if (cfg().lock_move_distance) return configured;
+  const float automatic = cfg().unload_measured_mm
+      ? cfg().unload_measured_mm + kUnloadLearnExtraMm
+      : cfg().preload_mm + pathMm() + kUnloadMarginMm;
+  return max(configured, automatic);
 }
 
 // How far a top-up may feed with the carriage still home before it counts as stuck. Right after
@@ -930,7 +947,7 @@ bool refillTick(const io::Sensors &s, uint32_t now) {
          pn(), consumed, joint);
     message = "refill: pushing new filament in";
   }
-  if (motor::isMoving() || jogging || !bufferFull(s) || now - refill_push_ms < kRefillPushMs ||
+  if (motor::isMoving() || manual_hold || !bufferFull(s) || now - refill_push_ms < kRefillPushMs ||
       refill_pushed_mm >= kRefillPushCapMm || printerHeaterOff()) {
     return false;
   }
@@ -1886,10 +1903,9 @@ void updateUnloading(const io::Sensors &s) {
         // With distance locking off, a successful full unload teaches the next unload its limit.
         uint16_t measured = (uint16_t)min(moved, (float)settings::kMaxMoveMm);
         if (measured != cfg().unload_measured_mm) {
-          logf("unload: the tip cleared the gear after %.0f mm, using that as the yardstick "
-               "(limit %.0f mm)",
-               moved, measured + kUnloadLearnExtraMm);
           settings::get().unload_measured_mm = measured;
+          logf("unload: the tip cleared the gear after %.0f mm, next limit %.0f mm",
+               moved, fullUnloadLimit());
           settings::save();
         }
       }
@@ -1946,8 +1962,8 @@ bool maybeStartFollowing() {
         fabsf(k1.extruder_velocity) > kFollowStopMmS) return false;
     follow_blocked_by_key = false;
   }
-  bool explicit_follow = k1.pbf_mode == 2;
-  if ((!cfg().retract_sync && !explicit_follow) || motor::isMoving() || jogging || testActive()) {
+  bool explicit_follow = follow_command_armed || k1.pbf_mode == 2;
+  if ((!cfg().retract_sync && !explicit_follow) || motor::isMoving() || manual_hold || testActive()) {
     return false;
   }
   // Never mirror positive E motion during an actual print. A forgotten M117 marker would
@@ -1971,7 +1987,7 @@ bool maybeStartFollowing() {
 
 void updateFollowing(const io::Sensors &s) {
   moonraker::Snapshot k1 = moonraker::snapshot();
-  bool explicit_follow = k1.pbf_mode == 2;
+  bool explicit_follow = follow_command_armed || k1.pbf_mode == 2;
   float followed = follow_start_pos - pos();
   if (!s.in2) {
     motor::stop();
@@ -2030,6 +2046,26 @@ void updateFollowing(const io::Sensors &s) {
             String(fabsf(followed), 0) + "mm";
 }
 
+bool serviceFollowCommand(const io::Sensors &s, uint32_t now, bool printer_automation) {
+  if (!follow_command_armed) return false;
+  const auto printer = moonraker::snapshot();
+  const bool can_follow = state == State::kReady || state == State::kStaged || state == State::kFollowing;
+  if (!can_follow || !s.in2 || !printer_automation || !printer.fresh || !printer.klippy_ready ||
+      printer.age_ms > kFollowMaxAgeMs || printer.print_state == moonraker::PrintState::kPrinting ||
+      now - follow_command_started_ms >= kFollowCommandTimeoutMs) {
+    follow_command_armed = false;
+    if (state == State::kFollowing && s.in2) {
+      motor::halt();
+      enter(follow_return, "follow ended");
+      return true;
+    }
+    return false;
+  }
+  if (state == State::kFollowing) return false;  // run the normal velocity tracking
+  if (!maybeStartFollowing()) message = "FOLLOW armed: waiting for printer";
+  return true;
+}
+
 // ---- Letting go of the filament while the printer unloads ----
 //
 // A tip-forming routine oscillates the filament in and out several times. FOLLOW cannot
@@ -2048,7 +2084,7 @@ bool canFree() {
     case State::kFollowing:
     case State::kUnloaded:
     case State::kTailOut:
-      return !jogging && !web_hold && !testActive() && motor::driverOk() && !locked();
+      return !manual_hold && !web_hold && !testActive() && motor::driverOk() && !locked();
     default:
       return false;
   }
@@ -2057,7 +2093,7 @@ bool canFree() {
 void enterFree(const String &why, bool from_k1, bool from_retract) {
   if (state == State::kFree) return;
   if (motor::isMoving()) motor::halt();
-  jogging = false;
+  manual_hold = false;
   // Returning into FOLLOW would restart a retraction that is already over.
   free_return = state == State::kFollowing ? follow_return : state;
   free_from_k1 = from_k1;
@@ -2172,7 +2208,7 @@ void exitStandby(const String &why) {
 // Called while READY: counts down standby_min of nothing happening, then lets go.
 void standbyTick(uint32_t now) {
   const Settings &c = cfg();
-  standby_counting = c.standby && !jogging && !web_hold && !motor::isMoving() && !testActive() &&
+  standby_counting = c.standby && !manual_hold && !web_hold && !motor::isMoving() && !testActive() &&
                      !k1Busy(moonraker::snapshot());
   if (!standby_counting) {
     standby_busy_ms = now;
@@ -2248,7 +2284,8 @@ bool runPreloadState(const io::Sensors &s) {
 
 void runState(const io::Sensors &s, uint32_t now, bool printer_automation) {
   // While unselected, a held key owns the motor until it is released.
-  if (!printer_automation && jogging) return;
+  if (!printer_automation && manual_hold) return;
+  if (serviceFollowCommand(s, now, printer_automation)) return;
   if (runPreloadState(s)) return;
   // Let a stopped manual move's UP click finish before restarting automatic feeding.
   const bool waiting_for_up = up_stop_press || (up_click_pending && up_click_stopped);
@@ -2277,7 +2314,8 @@ void runState(const io::Sensors &s, uint32_t now, bool printer_automation) {
       if (load_ext_armed) {
         moonraker::Snapshot k1 = moonraker::snapshot();
         if (!k1.fresh) {
-          load_ext_baseline = false;  // reading is stale: re-baseline when it comes back
+          load_ext_baseline = false;  // re-baseline when the reading comes back
+          load_expect_edge = false;  // allow a distance-based finish while offline
         } else if (!load_ext_baseline) {
           load_ext_baseline = true;
           load_ext_prev = k1.ext_sensor;
@@ -2359,7 +2397,7 @@ void runState(const io::Sensors &s, uint32_t now, bool printer_automation) {
       if (refillTick(s, now)) break;
       relaxTick(s, now);  // only with the carriage out, so it never meets a top-up
       endHoldMessage(false);
-      if (!jogging && !motor::isMoving() && bufferEmpty(s) && !btestOwnsMotor()) {
+      if (!manual_hold && !motor::isMoving() && bufferEmpty(s) && !btestOwnsMotor()) {
         uint32_t blocked_ms = topUpBlockRemainingMs(now);
         if (blocked_ms) {
           if (!maybeStartFollowing()) {
@@ -2417,7 +2455,7 @@ void runState(const io::Sensors &s, uint32_t now, bool printer_automation) {
   }
 }
 
-bool canJog() {
+bool canStartManualHold() {
   if (motor::isMoving()) return false;
   return state == State::kStaged || state == State::kReady || state == State::kUnloaded ||
          state == State::kInsertWait || state == State::kTailOut || state == State::kEmpty;
@@ -2440,11 +2478,12 @@ bool actionRunning() {
 }
 
 void stopAction(const char *why) {
+  follow_command_armed = false;
   stopTests(why);
   const io::Sensors &s = io::sensors();
   if (web_hold) web_hold_refused = true;  // keep-alives from the same press cannot restart it
   web_hold = false;
-  jogging = false;
+  manual_hold = false;
   unload_from_click = false;
   switch (state) {
     case State::kInserting:
@@ -2470,7 +2509,7 @@ void stopAction(const char *why) {
       enter(follow_return, why);
       break;
     default:
-      motor::stop();  // a jog in an idle state
+      motor::stop();  // a manual move in an idle state
       logf("%s", why);
       break;
   }
@@ -2486,29 +2525,31 @@ void startManualHold(bool feed, float speed, const char *source) {
     motor::halt();
     enter(State::kReady);
   }
-  if (!canJog()) return;
-  jogging = true;
+  if (!canStartManualHold()) return;
+  manual_hold = true;
   applyMovePressure();
   if (capped) motor::moveMm(Dir::kFeed, kLoadedHoldMaxMm, speed);
   else motor::run(feed ? Dir::kFeed : Dir::kRetract, speed);
   logf("%s hold: %s%s", source, feed ? "feed" : "retract", capped ? " (max 20 mm, filament at printer)" : "");
 }
 
-void startKeyHold(bool feed) { startManualHold(feed, kJogSpeed, "key"); }
+void startKeyHold(bool feed) { startManualHold(feed, kManualMoveSpeed, "key"); }
 
-void upClick() {
+bool upClick() {
   const io::Sensors &s = io::sensors();
   if (filamentAtPrinter()) {
     logf("UP click ignored: filament already at the printer, hold UP to feed (max 20 mm)");
     message = "hold UP to feed (max 20mm)";
-    return;
+    return false;
   }
   if (s.in2) {
-    logf("UP click: feed %u mm", cfg().load_mm);
+    logf("load: feed %u mm", cfg().load_mm);
     startLoad(cfg().load_mm, true, true);
-  } else if (s.in1) {
-    startInsert();  // filament at the inlet but not in the gear yet: grab it
+    return true;
   }
+  if (!s.in1) return false;
+  startInsert();  // filament at the inlet but not in the gear yet: grab it
+  return true;
 }
 
 void backSingleClick() {
@@ -2523,16 +2564,22 @@ void backSingleClick() {
   unload_click_ms = millis();
 }
 
-void backDoubleClick() {
+void startFullUnload() {
   if (motor::isMoving()) motor::halt();
-  logf("BACK double click: unload until empty");
   unload_from_click = false;
-  startUnload(fullUnloadLimit(), true, true);
+  const float limit = fullUnloadLimit();
+  logf("unload: full retract limit %.0f mm", limit);
+  startUnload(limit, true, true);
+}
+
+void backDoubleClick() {
+  logf("BACK double click: unload until empty");
+  startFullUnload();
 }
 
 void stageByUpDoubleClick() {
   motor::halt();
-  jogging = false;
+  manual_hold = false;
   if (web_hold) web_hold_refused = true;
   web_hold = false;
   up_click_pending = up_stop_press = up_click_stopped = false;
@@ -2548,12 +2595,12 @@ void handleKey(io::KeyEvent e) {
   bool is_up = e == KeyEvent::kUpDown || e == KeyEvent::kUpShort || e == KeyEvent::kUpHoldStart ||
                e == KeyEvent::kUpHoldEnd;
   bool &swallow = is_up ? swallow_up : swallow_back;
+  if (e == KeyEvent::kUpDown || e == KeyEvent::kBackDown) follow_command_armed = false;
 
   if (state == State::kStuck || state == State::kError) {
     up_click_pending = up_stop_press = up_click_stopped = false;
     if (e == KeyEvent::kUpDown || e == KeyEvent::kBackDown) {
-      io::alarm(false);
-      settle();
+      clearAlarmAndSettle();
       swallow = true;
     }
     return;
@@ -2623,10 +2670,10 @@ void handleKey(io::KeyEvent e) {
         back_convert_pending = true;  // wait: short press = stop, hold = switch to hold retract
         return;
       }
-      if (actionRunning() || jogging || web_hold) {
+      if (actionRunning() || manual_hold || web_hold) {
         up_stop_press = is_up && !testActive() &&
                         (state == State::kLoading || state == State::kUnloading ||
-                         state == State::kFollowing || jogging || web_hold ||
+                         state == State::kFollowing || manual_hold || web_hold ||
                          (motor::isMoving() && (state == State::kReady || state == State::kStaged)));
         stopAction("stopped by key");
         swallow = true;
@@ -2682,8 +2729,8 @@ void handleKey(io::KeyEvent e) {
         if (is_up) up_stop_press = false;
         return;
       }
-      if (jogging && !web_hold) {
-        jogging = false;
+      if (manual_hold && !web_hold) {
+        manual_hold = false;
         motor::stop();
         logf("key hold released, moved %.1f mm", motor::moveDistanceMm());
       }
@@ -2749,7 +2796,8 @@ void handleKeys(bool printer_automation = true) {
         continue;
       }
       if (!motor::isMoving() && !testActive()) {
-        jogging = false;
+        manual_hold = false;
+        follow_command_armed = false;
         ui::menuOpen();
       }
       continue;
@@ -2767,7 +2815,7 @@ void logSensorEdges(const io::Sensors &s) {
 }
 
 void releaseIfIdle(uint32_t now) {
-  if (motor::isMoving() || jogging) {
+  if (motor::isMoving() || manual_hold) {
     last_motion_ms = now;
     return;
   }
@@ -2860,22 +2908,24 @@ void verboseLog(uint32_t now) {
 void stopWebHold(const char *why) {
   if (!web_hold) return;
   web_hold = false;
-  jogging = false;
+  manual_hold = false;
   motor::stop();
   logf("hold released (%s), moved %.1f mm", why, motor::moveDistanceMm());
 }
 
-// Manual moves are refused while an alarm, calibration or missing driver needs attention.
-bool refusedWhileLocked(const char *what) {
+String motionLockReason(const char *what) {
   if (!moonraker::automationAllowed()) {
     logf("%s refused: feeder not selected in Klipper", what);
-    return true;
+    return "Feeder is not selected and active in Klipper.";
   }
-  if (!locked()) return false;
-  logf("%s refused: %s", what, lockReason().c_str());
+  if (!locked()) return {};
+  const String reason = lockReason();
+  logf("%s refused: %s", what, reason.c_str());
   message = lockText();
-  return true;
+  return reason;
 }
+
+bool refusedWhileLocked(const char *what) { return !motionLockReason(what).isEmpty(); }
 
 bool busyForManual() {
   return state == State::kStuck || state == State::kError || testActive() ||
@@ -2884,14 +2934,14 @@ bool busyForManual() {
 
 bool localMotionInProgress() {
   return state == State::kInserting || state == State::kPreload ||
-         (distance_move_from_key && (state == State::kLoading || state == State::kUnloading)) ||
-         (jogging && !web_hold);
+         (distance_move_is_local && (state == State::kLoading || state == State::kUnloading)) ||
+         (manual_hold && !web_hold);
 }
 
 bool suspendUnselected(const moonraker::Snapshot &selection) {
   if (moonraker::automationAllowed(selection)) return false;
   if (testActive() || (!localMotionInProgress() &&
-      (actionRunning() || state == State::kFeeding || web_hold || jogging))) {
+      (actionRunning() || state == State::kFeeding || web_hold || manual_hold))) {
     motor::halt();
     stopAction("feeder not selected in Klipper");
   }
@@ -2941,7 +2991,7 @@ void update() {
   if (!motor::driverOk()) {
     if (state != State::kNoDriver) {
       motor::halt();
-      jogging = false;
+      manual_hold = false;
       enter(State::kNoDriver, "no motor power (24V?)");
     }
   } else if (state == State::kNoDriver) {
@@ -2958,7 +3008,7 @@ void update() {
       web_hold_refused = false;  // the refused press has ended (or its release was lost)
       if (web_hold) stopWebHold("no keep-alive");
     }
-    freeTick(now);
+    if (!follow_command_armed) freeTick(now);
   }
   if (!ui::menuActive()) runState(s, now, printer_automation);
   if (printer_automation) {
@@ -2975,43 +3025,73 @@ void update() {
   verboseLog(now);
 }
 
-void cmdFree(bool on) {
-  if (!moonraker::automationAllowed()) return;
-  if (on) {
-    if (state == State::kFree) return;
-    if (refusedWhileLocked("release the gear")) return;
-    if (!canFree()) {
-      logf("cannot release the gear in %s", stateName(state));
-      return;
-    }
-    free_blocked = false;
-    enterFree("gear released by hand", false);
-  } else if (state == State::kFree) {
-    exitFree("gripped by hand", true);
+String cmdFree(bool on) {
+  if (!on) {
+    if (!moonraker::automationAllowed()) return "Feeder is not selected and active in Klipper.";
+    if (state == State::kFree) exitFree("gripped by hand", true);
+    return {};
   }
+  const String reason = motionLockReason("release the gear");
+  if (!reason.isEmpty()) return reason;
+  if (state == State::kFree) return {};
+  if (!canFree()) {
+    logf("cannot release the gear in %s", stateName(state));
+    return String("Cannot release the gear in state ") + stateName(state) + ".";
+  }
+  free_blocked = false;
+  enterFree("gear released by hand", false);
+  return {};
 }
 
-void cmdLoad() {
-  if (refusedWhileLocked("load")) return;
-  if (testActive()) {
-    logf("load ignored: a test is running (press stop first)");
-    return;
+String cmdFollow() {
+  const String reason = motionLockReason("follow");
+  if (!reason.isEmpty()) return reason;
+  const auto printer = moonraker::snapshot();
+  if (!printer.fresh || !printer.klippy_ready || printer.age_ms > kFollowMaxAgeMs)
+    return "No fresh printer motion data from Moonraker.";
+  if (printer.print_state == moonraker::PrintState::kPrinting)
+    return "Pause the print before following extruder motion.";
+  if (!io::sensors().in2) return "No filament detected at the gear.";
+  if (ui::menuActive() || testActive() || manual_hold || web_hold ||
+      (state != State::kReady && state != State::kStaged && state != State::kFree) ||
+      motor::isMoving())
+    return String("Cannot start follow in feeder state ") + stateName(state) + ".";
+
+  if (state == State::kFree) {
+    exitFree("gear gripped for follow", true);
+    if (state != State::kReady && state != State::kStaged)
+      enter(State::kStaged, "gear gripped for follow");
   }
-  if (!io::sensors().in2 || motor::isMoving()) {
-    logf("load needs filament at the gear and the motor idle");
-    return;
-  }
-  startLoad(cfg().load_mm, true);
+  follow_command_armed = true;
+  follow_command_started_ms = millis();
+  follow_recent_mm = 0;
+  message = "FOLLOW armed: waiting for printer";
+  logf("follow: armed for %u seconds", (unsigned)(kFollowCommandTimeoutMs / 1000));
+  return {};
 }
 
-void cmdUnload() {
-  if (refusedWhileLocked("unload")) return;
-  if (testActive()) {
-    logf("unload ignored: a test is running (press stop first)");
-    return;
-  }
-  if (motor::isMoving()) motor::halt();
-  startUnload(fullUnloadLimit(), true);
+String cmdLoad() {
+  const String reason = motionLockReason("load");
+  if (!reason.isEmpty()) return reason;
+  if (testActive()) return "Cannot load while a feeder test is running.";
+  if (busyForManual() || state == State::kFree)
+    return String("Cannot load in feeder state ") + stateName(state) + ".";
+  if (ui::menuActive()) return "Close the settings menu before loading.";
+  if (actionRunning() || motor::isMoving()) return "Feeder is busy.";
+  if (!io::sensors().in1 && !io::sensors().in2)
+    return "No filament detected at the inlet or gear.";
+  if (!upClick()) return "Filament is already at the printer.";
+  return {};
+}
+
+String cmdUnload() {
+  const String reason = motionLockReason("unload");
+  if (!reason.isEmpty()) return reason;
+  if (testActive()) return "Cannot unload while a feeder test is running.";
+  if (busyForManual()) return String("Cannot unload in feeder state ") + stateName(state) + ".";
+  if (ui::menuActive()) return "Close the settings menu before unloading.";
+  startFullUnload();
+  return {};
 }
 
 void cmdFeedDistance(float mm) {
@@ -3031,7 +3111,7 @@ void cmdUnloadDistance(float mm) {
     return;
   }
   if (motor::isMoving()) motor::halt();
-  jogging = web_hold = false;
+  manual_hold = web_hold = false;
   logf("retract by distance %.0f mm", mm);
   startUnload(mm, false);
 }
@@ -3047,7 +3127,7 @@ void cmdHold(bool feed) {
     return;
   }
   if (!busyForManual()) startManualHold(feed, kWebHoldSpeed, "web");
-  web_hold = jogging;
+  web_hold = manual_hold;
   if (!web_hold) {
     web_hold_refused = true;
     logf("hold refused in state %s", stateName(state));
@@ -3060,23 +3140,27 @@ void cmdHoldStop() {
 }
 
 void cmdStop() {
+  follow_command_armed = false;
   stopTests("stopped");
   motor::halt();
-  jogging = false;
+  manual_hold = false;
   web_hold = false;
-  io::alarm(false);
-  settle();
+  clearAlarmAndSettle();
 }
 
-void cmdJog(float mm) {
-  if (refusedWhileLocked("jog")) return;
-  if (motor::isMoving() || mm == 0 || testActive()) {
-    logf("jog ignored (%s)", mm == 0 ? "0 mm" : testActive() ? "test running" : "motor busy");
-    return;
-  }
-  logf("jog %+.0f mm", mm);
+String cmdMove(float mm) {
+  const String reason = motionLockReason("move");
+  if (!reason.isEmpty()) return reason;
+  if (!isfinite(mm) || mm == 0 || fabsf(mm) > settings::kMaxMoveMm)
+    return "Move distance must be nonzero and between -10000 and 10000 mm.";
+  if (testActive()) return "Cannot move while a feeder test is running.";
+  if (busyForManual()) return String("Cannot move in feeder state ") + stateName(state) + ".";
+  if (motor::isMoving()) return "Feeder is busy.";
+  follow_command_armed = false;
+  logf("move %+.0f mm", mm);
   applyMovePressure();
-  motor::moveMm(mm > 0 ? Dir::kFeed : Dir::kRetract, fabsf(mm), kJogSpeed);
+  motor::moveMm(mm > 0 ? Dir::kFeed : Dir::kRetract, fabsf(mm), kManualMoveSpeed);
+  return {};
 }
 
 void cmdPressureTest() {

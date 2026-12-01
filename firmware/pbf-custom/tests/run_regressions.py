@@ -47,14 +47,16 @@ with tempfile.TemporaryDirectory(prefix="pbf-regressions-") as directory:
         "float pathMm()", "float fullUnloadLimit()", "bool bufferFull(", "bool bufferEmpty(",
         "float relaxLimitMm()", "void relaxTick(", "void endHoldMessage(",
         "bool updateHubUnload(", "void updateUnloading(",
-        "bool locked()", "String lockText()", "String lockReason()",
+        "const char *stateName(", "void clearAlarmAndSettle()", "bool locked()", "String lockText()", "String lockReason()",
         "bool printerHasActivePrint()", "void ptestEnd(", "const char *testRefusal()",
         "void btestEnd(", "void stopTests(", "void freeTick(",
         "bool actionRunning()", "void stopAction(", "bool filamentAtPrinter()",
-        "void upClick()", "void backSingleClick()", "void backDoubleClick()",
+        "bool upClick()", "void backSingleClick()", "void startFullUnload()", "void backDoubleClick()",
         "void stageByUpDoubleClick()", "void handleKey(", "void serviceClicks()",
-        "bool maybeStartFollowing()", "void handleKeys(", "bool runPreloadState(",
+        "bool maybeStartFollowing()", "bool serviceFollowCommand(", "void handleKeys(", "bool runPreloadState(",
         "bool localMotionInProgress()", "bool suspendUnselected(", "void acknowledgeLocalIdle(",
+        "String motionLockReason(", "bool busyForManual()", "String cmdFollow()", "void cmdStop()",
+        "String cmdLoad()", "String cmdUnload()",
     ])
     (build / "settings_under_test.inc").write_text(settings, encoding="utf-8")
     (build / "feeder_under_test.inc").write_text(feeder, encoding="utf-8")
