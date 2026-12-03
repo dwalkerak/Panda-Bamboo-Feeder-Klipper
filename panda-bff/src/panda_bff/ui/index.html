@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Panda-BFF</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script src="/assets/dashboard.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p>Bamboo Force Feeder</p>
+      <h1>Panda-BFF</h1>
+    </header>
+    <section aria-labelledby="printer-title">
+      <h2 id="printer-title">Printer</h2>
+      <dl>
+        <div><dt>Moonraker</dt><dd id="connection">Loading</dd></div>
+        <div><dt>Klipper</dt><dd id="klipper">—</dd></div>
+        <div><dt>Print state</dt><dd id="print-state">—</dd></div>
+        <div><dt>File</dt><dd id="filename">—</dd></div>
+      </dl>
+    </section>
+    <section aria-labelledby="feeder-title">
+      <h2 id="feeder-title">Feeder assignments</h2>
+      <p id="usb-help">USB status will be available when feeder firmware and serial transport support are added.</p>
+      <form id="assignments">
+        <div id="rows"></div>
+        <p id="empty" hidden>No feeders assigned.</p>
+        <div class="actions">
+          <button id="add" type="button" disabled>Add feeder</button>
+          <button id="save" type="submit" disabled>Save assignments</button>
+        </div>
+      </form>
+      <p id="notice" role="status"></p>
+    </section>
+  </main>
+  <template id="row">
+    <fieldset class="feeder">
+      <legend></legend>
+      <label>Feeder name <input name="name" required maxlength="32" pattern="[a-zA-Z][a-zA-Z0-9_]{0,31}" placeholder="primary"></label>
+      <label>Hardware ID <input name="hardware_id" required maxlength="128" spellcheck="false"></label>
+      <span class="usb-status" aria-describedby="usb-help"></span>
+      <button class="remove" type="button">Remove</button>
+    </fieldset>
+  </template>
+</body>
+</html>
