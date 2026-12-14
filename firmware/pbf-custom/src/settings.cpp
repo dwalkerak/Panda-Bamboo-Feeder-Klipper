@@ -134,13 +134,14 @@ Link link() {
   l.api_key = current.api_key;
   l.sensor = current.sensor;
   if (current.macro_link_enabled) l.macro_link_name = current.macro_link_name;
+  l.remote_hub_enabled = current.remote_hub_enabled;
   l.direct_hub = !current.remote_hub_address.isEmpty();
   return l;
 }
 
 String remoteHubAddress() {
   Guard g;
-  return current.remote_hub_address;
+  return current.remote_hub_enabled ? current.remote_hub_address : String();
 }
 
 void load() {
@@ -168,6 +169,7 @@ void load() {
   current.macro_link_name = d.macro_link_name;
   assignFeederName(current.macro_link_name,
                    prefs.getString("macro_name", prefs.getString("macro_prefix", d.macro_link_name)));
+  current.remote_hub_enabled = prefs.getBool("hub_peer_on", d.remote_hub_enabled);
   current.remote_hub_address = "";
   assignRemoteHubAddress(current.remote_hub_address, prefs.getString("hub_peer_ip", ""));
   current.stuck_mm = prefs.getUShort("stuck", d.stuck_mm);
@@ -202,6 +204,7 @@ void load() {
   current.moonraker_post_timeout_ms = prefs.getUShort("mr_post_ms", d.moonraker_post_timeout_ms);
   current.lock_printing = prefs.getBool("k1_lock", d.lock_printing);
   current.pause_on_stuck = prefs.getBool("k1_pause", d.pause_on_stuck);
+  current.notify_on_stuck = prefs.getBool("k1_njam", current.pause_on_stuck);
   current.nofeed_mm = prefs.getUShort("nofeed_mm", d.nofeed_mm);
   current.stop_at_extruder = prefs.getBool("k1_stopext", d.stop_at_extruder);
   // Was one byte ("k1_extra", max 100) before v0.10.0.
@@ -217,6 +220,10 @@ void load() {
   current.english = prefs.getBool("lang_en", d.english);
   current.wifi_ssid = prefs.getString("wifi_ssid", "");
   current.wifi_pass = prefs.getString("wifi_pass", "");
+  current.hotspot_ssid = prefs.getString("ap_ssid", d.hotspot_ssid);
+  current.hotspot_password = prefs.getString("ap_pass", d.hotspot_password);
+  current.disable_hotspot_on_sta = prefs.getBool("ap_off_sta", d.disable_hotspot_on_sta);
+  current.disable_wifi_on_usb = prefs.getBool("wifi_off_usb", d.disable_wifi_on_usb);
   prefs.end();
   sanitize(current);
 }
@@ -240,6 +247,7 @@ void save() {
   prefs.putUShort("hub_unload_mm", current.hub_main_unload_extra_mm);
   prefs.putBool("macro_link_en", current.macro_link_enabled);
   prefs.putString("macro_name", current.macro_link_name);
+  prefs.putBool("hub_peer_on", current.remote_hub_enabled);
   prefs.putString("hub_peer_ip", current.remote_hub_address);
   prefs.putUShort("stuck", current.stuck_mm);
   prefs.putUChar("overfeed", current.overfeed_mm);
@@ -268,6 +276,7 @@ void save() {
   prefs.putUShort("mr_post_ms", current.moonraker_post_timeout_ms);
   prefs.putBool("k1_lock", current.lock_printing);
   prefs.putBool("k1_pause", current.pause_on_stuck);
+  prefs.putBool("k1_njam", current.notify_on_stuck);
   prefs.putUShort("nofeed_mm", current.nofeed_mm);
   prefs.putBool("k1_stopext", current.stop_at_extruder);
   prefs.putUShort("ext_extra", current.extruder_extra_mm);
@@ -282,6 +291,10 @@ void save() {
   prefs.putBool("lang_en", current.english);
   prefs.putString("wifi_ssid", current.wifi_ssid);
   prefs.putString("wifi_pass", current.wifi_pass);
+  prefs.putString("ap_ssid", current.hotspot_ssid);
+  prefs.putString("ap_pass", current.hotspot_password);
+  prefs.putBool("ap_off_sta", current.disable_hotspot_on_sta);
+  prefs.putBool("wifi_off_usb", current.disable_wifi_on_usb);
   prefs.end();
 }
 
@@ -309,6 +322,7 @@ void appendJson(String &out) {
   out += ",\"macro_link_enabled\":" + String(s.macro_link_enabled ? "true" : "false");
   out += ",\"macro_link_name\":";
   logbuf::appendJsonString(out, s.macro_link_name.c_str());
+  out += ",\"remote_hub_enabled\":" + String(s.remote_hub_enabled ? "true" : "false");
   out += ",\"remote_hub_address\":";
   logbuf::appendJsonString(out, s.remote_hub_address.c_str());
   out += ",\"stuck_mm\":" + String(s.stuck_mm);
@@ -342,6 +356,7 @@ void appendJson(String &out) {
   out += ",\"api_key_set\":" + String(s.api_key.length() ? "true" : "false");
   out += ",\"lock_printing\":" + String(s.lock_printing ? "true" : "false");
   out += ",\"pause_on_stuck\":" + String(s.pause_on_stuck ? "true" : "false");
+  out += ",\"notify_on_stuck\":" + String(s.notify_on_stuck ? "true" : "false");
   out += ",\"nofeed_mm\":" + String(s.nofeed_mm);
   out += ",\"stop_at_extruder\":" + String(s.stop_at_extruder ? "true" : "false");
   out += ",\"extruder_extra_mm\":" + String(s.extruder_extra_mm);
@@ -355,6 +370,11 @@ void appendJson(String &out) {
   out += ",\"english\":" + String(s.english ? "true" : "false");
   out += ",\"wifi_ssid\":";
   logbuf::appendJsonString(out, s.wifi_ssid.c_str());
+  out += ",\"hotspot_ssid\":";
+  logbuf::appendJsonString(out, s.hotspot_ssid.c_str());
+  out += ",\"hotspot_password_set\":" + String(s.hotspot_password.isEmpty() ? "false" : "true");
+  out += ",\"disable_hotspot_on_sta\":" + String(s.disable_hotspot_on_sta ? "true" : "false");
+  out += ",\"disable_wifi_on_usb\":" + String(s.disable_wifi_on_usb ? "true" : "false");
   out += '}';
 }
 
@@ -401,6 +421,16 @@ bool assignSteps(float &field, const String &value) {
   return true;
 }
 
+bool validHotspotText(const String &value, size_t max_bytes, bool password) {
+  if (value.length() > max_bytes) return false;
+  if (password && !value.isEmpty() && value.length() < 8) return false;
+  for (size_t i = 0; i < value.length(); ++i) {
+    const auto ch = static_cast<unsigned char>(value[i]);
+    if (ch < 32 || ch == 127 || (password && ch > 126)) return false;
+  }
+  return true;
+}
+
 bool applyValue(Settings &s, const String &name, const String &value) {
   bool valid = true;
   bool on = value == "1" || value.equalsIgnoreCase("on") || value.equalsIgnoreCase("true");
@@ -422,6 +452,7 @@ bool applyValue(Settings &s, const String &name, const String &value) {
     valid = assignInteger(s.hub_main_unload_extra_mm, value, 0, kMaxHubUnloadExtraMm);
   else if (name == "macro_link_enabled") s.macro_link_enabled = on;
   else if (name == "macro_link_name") valid = assignFeederName(s.macro_link_name, value);
+  else if (name == "remote_hub_enabled") s.remote_hub_enabled = on;
   else if (name == "remote_hub_address") valid = assignRemoteHubAddress(s.remote_hub_address, value);
   else if (name == "stuck_mm") valid = assignInteger(s.stuck_mm, value, 30, 500);
   else if (name == "overfeed_mm") valid = assignInteger(s.overfeed_mm, value, 0, 25);
@@ -453,6 +484,7 @@ bool applyValue(Settings &s, const String &name, const String &value) {
     valid = assignInteger(s.moonraker_post_timeout_ms, value, 100, 5000);
   else if (name == "lock_printing") s.lock_printing = on;
   else if (name == "pause_on_stuck") s.pause_on_stuck = on;
+  else if (name == "notify_on_stuck") s.notify_on_stuck = on;
   else if (name == "nofeed_mm") valid = assignInteger(s.nofeed_mm, value, 30, 2000, true);
   else if (name == "stop_at_extruder") s.stop_at_extruder = on;
   else if (name == "extruder_extra_mm") valid = assignInteger(s.extruder_extra_mm, value, 0, kMaxExtraMm);
@@ -464,6 +496,14 @@ bool applyValue(Settings &s, const String &name, const String &value) {
   else if (name == "free_retract_mm") valid = assignInteger(s.free_retract_mm, value, 10, 200);
   else if (name == "notify_runout") s.notify_runout = on;
   else if (name == "english") s.english = on;
+  else if (name == "hotspot_ssid") {
+    valid = validHotspotText(value, 32, false);
+    if (valid) s.hotspot_ssid = value;
+  } else if (name == "hotspot_password") {
+    valid = validHotspotText(value, 63, true);
+    if (valid) s.hotspot_password = value;
+  } else if (name == "disable_hotspot_on_sta") s.disable_hotspot_on_sta = on;
+  else if (name == "disable_wifi_on_usb") s.disable_wifi_on_usb = on;
   else return false;
   return valid;
 }

@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix="pbf-regressions-") as directory:
     settings = functions("settings.cpp", [
         "template <typename T>\nT clampValue", "bool assignFeederName(", "bool assignRemoteHubAddress(",
         "void sanitize(Settings &s)",
-        "template <typename T>\nbool assignInteger", "bool assignSteps(",
+        "template <typename T>\nbool assignInteger", "bool assignSteps(", "bool validHotspotText(",
         "bool applyValue(", "bool validate(", "bool set(",
     ])
     feeder = functions("feeder.cpp", [
@@ -47,16 +47,19 @@ with tempfile.TemporaryDirectory(prefix="pbf-regressions-") as directory:
         "float pathMm()", "float fullUnloadLimit()", "bool bufferFull(", "bool bufferEmpty(",
         "float relaxLimitMm()", "void relaxTick(", "void endHoldMessage(",
         "bool updateHubUnload(", "void updateUnloading(",
-        "const char *stateName(", "void clearAlarmAndSettle()", "bool locked()", "String lockText()", "String lockReason()",
+        "const char *stateName(", "bool bufferOverride(", "void trackBufferResume(",
+        "void clearAlarmAndSettle()", "bool locked()", "String lockText()", "String lockReason()",
         "bool printerHasActivePrint()", "void ptestEnd(", "const char *testRefusal()",
         "void btestEnd(", "void stopTests(", "void freeTick(",
-        "bool actionRunning()", "void stopAction(", "bool filamentAtPrinter()",
-        "bool upClick()", "void backSingleClick()", "void startFullUnload()", "void backDoubleClick()",
-        "void stageByUpDoubleClick()", "void handleKey(", "void serviceClicks()",
+        "bool actionRunning()", "bool idleForRestart()", "void stopAction(", "bool filamentAtPrinter()",
+        "void recordRunoutGearClear()", "void enterRunout(", "void applyRefillHold()",
+        "bool upClick()", "void backSingleClick()", "void startFullUnload(", "void backDoubleClick()",
+        "void stageBuffer()", "void stageByUpDoubleClick()", "void handleKey(", "void serviceClicks()",
         "bool maybeStartFollowing()", "bool serviceFollowCommand(", "void handleKeys(", "bool runPreloadState(",
         "bool localMotionInProgress()", "bool suspendUnselected(", "void acknowledgeLocalIdle(",
         "String motionLockReason(", "bool busyForManual()", "String cmdFollow()", "void cmdStop()",
-        "String cmdLoad()", "String cmdUnload()",
+        "String cmdLoad()", "String cmdUnload(", "bool canResumeBuffer(", "String cmdChangeState(",
+        "void flushBufferSummary(",
     ])
     (build / "settings_under_test.inc").write_text(settings, encoding="utf-8")
     (build / "feeder_under_test.inc").write_text(feeder, encoding="utf-8")

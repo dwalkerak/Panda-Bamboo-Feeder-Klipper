@@ -19,6 +19,7 @@
 #include "settings.h"
 #include "stats.h"
 #include "ui.h"
+#include "usb_link.h"
 
 namespace {
 
@@ -31,6 +32,7 @@ void printHelp() {
   Serial.println("          invert_dir load_speed buffer_speed unload_speed stop_unload_at_in2");
   Serial.println("          standby standby_min");
   Serial.println("          printer_name printer_host printer_port sensor (auto | none | name)");
+  Serial.println("          USB host protocol: @PBF {JSON}");
 }
 
 void handleCommand(String cmd) {
@@ -73,13 +75,24 @@ void handleCommand(String cmd) {
 }
 
 void pollSerial() {
-  while (Serial.available()) {
-    char c = (char)Serial.read();
+  static bool overflow = false;
+  for (unsigned budget = 256; budget && Serial.available(); --budget) {
+    const char c = static_cast<char>(Serial.read());
     if (c == '\n' || c == '\r') {
-      handleCommand(line);
+      if (!overflow && !line.isEmpty()) {
+        if (line.startsWith("@PBF ")) {
+          usb_link::handleFrame(line.c_str() + 5);
+        } else if (!usb_link::active() && line.length() <= 64) {
+          handleCommand(line);
+        }
+      }
       line = "";
-    } else if (line.length() < 64) {
-      line += c;
+      overflow = false;
+      return;
+    }
+    if (!overflow) {
+      if (line.length() < usb_link::kMaxFrame && c != '\0') overflow = !line.concat(c);
+      else overflow = true;
     }
   }
 }
@@ -91,6 +104,8 @@ void setup() {
   settings::load();
   bool driver_ok = motor::begin();
 
+  Serial.setRxBufferSize(4096);
+  Serial.setTxBufferSize(4096);
   Serial.begin(115200);
   delay(100);
   Serial.println();
@@ -104,6 +119,7 @@ void setup() {
   logbuf::logf("boot: firmware v%s, driver %s", PBF_FW_VERSION, driver_ok ? "OK" : "not answering");
   stats::begin();
   feeder::begin();
+  usb_link::begin();
   net::begin();
   peer_hub::begin();
   moonraker::begin();
@@ -111,7 +127,8 @@ void setup() {
 }
 
 void loop() {
-  pollSerial();
+  usb_link::update();
+  if (usb_link::readyForFrame()) pollSerial();
   io::update();
   motor::update();
   feeder::update();

@@ -23,13 +23,22 @@ constexpr const char *kHostname = "pbf";
 constexpr const char *kApPassword = "pbf12345";
 constexpr uint32_t kStaTimeoutMs = 20000;       // then open the access point as a fallback
 constexpr uint32_t kApOffAfterConnectMs = 60000;
+constexpr uint32_t kWifiModeRetryMs = 2000;
+constexpr uint32_t kUsbBootGraceMs = 5000;
 
 WebServer server(80);
 bool services_started = false;
+bool routes_registered = false;
+bool usb_active = false;
+bool wifi_suspended = false;
+bool wifi_started = false;
+uint32_t wifi_boot_wait_ms = 0;
 bool ap_active = false;
 bool was_connected = false;
 uint32_t sta_start_ms = 0;
 uint32_t ap_off_at_ms = 0;
+uint32_t last_ap_attempt_ms = 0;
+uint32_t last_wifi_mode_attempt_ms = 0;
 String ap_ssid;
 
 bool staConnected() { return WiFi.status() == WL_CONNECTED; }
@@ -93,12 +102,7 @@ void sendActionResult(const String &action, const String &refusal) {
 void handleStatus() {
   String o = "{";
   feeder::appendStatusJson(o);
-  o += ",\"fw\":\"" PBF_FW_VERSION "\"";
-  o += ",\"pressure\":" + String(settings::get().pressure_level);
-  o += ",\"wifi_mode\":\"" + String(ap_active ? (staConnected() ? "sta+ap" : "ap") : "sta") + "\"";
-  o += ",\"ip\":\"" + ipString() + "\"";
-  o += ",\"rssi\":" + String(staConnected() ? WiFi.RSSI() : 0);
-  o += ",\"uptime\":" + String(millis() / 1000);
+  appendStatusJson(o);
   o += "}";
   sendJson(o);
 }
@@ -151,6 +155,10 @@ void handleAction() {
   if (cmd == "hold_stop") {  // also sent when the page is hidden: log only if something stops,
     feeder::cmdHoldStop();   // and do not wake the feeder (a phone locking is not a user action)
     sendJson("{\"ok\":true}");
+    return;
+  }
+  if (cmd == "stage" || cmd == "ready" || cmd == "recover" || cmd == "preload") {
+    sendActionResult(cmd, feeder::cmdChangeState(cmd));
     return;
   }
   feeder::wakeScreen();
@@ -238,30 +246,83 @@ void startServices() {
   ArduinoOTA.onError([](ota_error_t e) { logbuf::logf("ota: error %u", (unsigned)e); });
   ArduinoOTA.begin();
 
-  server.on("/", HTTP_GET, []() { server.send_P(200, "text/html; charset=utf-8", kIndexHtml); });
-  server.on("/api/status", HTTP_GET, handleStatus);
-  server.on("/api/log", HTTP_GET, handleLog);
-  server.on("/api/settings", HTTP_GET, handleSettingsGet);
-  server.on("/api/settings", HTTP_POST, handleSettingsPost);
-  server.on("/api/action", HTTP_POST, handleAction);
-  server.on("/api/wifi", HTTP_POST, handleWifi);
-  server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
-  server.onNotFound([]() { server.send(404, "text/plain", "not found"); });
+  if (!routes_registered) {
+    routes_registered = true;
+    server.on("/", HTTP_GET, []() { server.send_P(200, "text/html; charset=utf-8", kIndexHtml); });
+    server.on("/api/status", HTTP_GET, handleStatus);
+    server.on("/api/log", HTTP_GET, handleLog);
+    server.on("/api/settings", HTTP_GET, handleSettingsGet);
+    server.on("/api/settings", HTTP_POST, handleSettingsPost);
+    server.on("/api/action", HTTP_POST, handleAction);
+    server.on("/api/wifi", HTTP_POST, handleWifi);
+    server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
+    server.onNotFound([]() { server.send(404, "text/plain", "not found"); });
+  }
   server.begin();
   logbuf::line("web: server started, http://pbf.local");
 }
 
 void startAp() {
-  uint8_t mac[6];
-  WiFi.macAddress(mac);
-  char name[16];
-  snprintf(name, sizeof(name), "PBF-%02X%02X", mac[4], mac[5]);
-  ap_ssid = name;
-  WiFi.mode(settings::get().wifi_ssid.length() ? WIFI_AP_STA : WIFI_AP);
-  WiFi.softAP(ap_ssid.c_str(), kApPassword);
+  last_ap_attempt_ms = millis();
+  const Settings &s = settings::get();
+  ap_ssid = s.hotspot_ssid;
+  if (ap_ssid.isEmpty()) {
+    uint8_t mac[6];
+    WiFi.macAddress(mac);
+    char name[16];
+    snprintf(name, sizeof(name), "PBF-%02X%02X", mac[4], mac[5]);
+    ap_ssid = name;
+  }
+  const char *password = s.hotspot_password.isEmpty() ? kApPassword : s.hotspot_password.c_str();
+  if (!WiFi.mode(s.wifi_ssid.length() ? WIFI_AP_STA : WIFI_AP) ||
+      !WiFi.softAP(ap_ssid.c_str(), password)) {
+    logbuf::line("wifi: could not start the hotspot");
+    return;
+  }
   ap_active = true;
-  logbuf::logf("wifi: access point %s (password %s), http://%s", ap_ssid.c_str(), kApPassword,
+  ap_off_at_ms = 0;
+  logbuf::logf("wifi: access point %s, http://%s", ap_ssid.c_str(),
                WiFi.softAPIP().toString().c_str());
+}
+
+void startWifi() {
+  wifi_started = true;
+  WiFi.setHostname(kHostname);
+  const Settings &s = settings::get();
+  if (s.wifi_ssid.length()) {
+    if (!s.disable_hotspot_on_sta) startAp();
+    if (!ap_active) WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);  // lower latency for the web page
+    WiFi.begin(s.wifi_ssid.c_str(), s.wifi_pass.c_str());
+    sta_start_ms = millis();
+    logbuf::logf("wifi: connecting to \"%s\"", s.wifi_ssid.c_str());
+  } else {
+    startAp();
+  }
+  if (ap_active) startServices();
+}
+
+bool setWifiSuspended(bool suspend) {
+  if (wifi_suspended == suspend) return true;
+  last_wifi_mode_attempt_ms = millis();
+  if (suspend) {
+    if (services_started) {
+      ArduinoOTA.end();  // also stops mDNS
+      server.close();
+      services_started = false;
+    }
+    was_connected = ap_active = false;
+    ap_off_at_ms = 0;
+    // A USB session can open during boot, before the Wi-Fi driver has started.
+    if (wifi_started && !WiFi.mode(WIFI_OFF)) {
+      startWifi();
+      return false;
+    }
+  } else {
+    startWifi();
+  }
+  wifi_suspended = suspend;
+  return true;
 }
 
 }  // namespace
@@ -270,38 +331,54 @@ void begin() {
   if (settings::get().wifi_ssid.isEmpty()) importStockWifi();
   if (settings::get().printer_host.isEmpty()) importStockPrinter();
   WiFi.persistent(false);
-  WiFi.setHostname(kHostname);
-  const Settings &s = settings::get();
-  if (s.wifi_ssid.length()) {
-    WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);  // lower latency for the web page
-    WiFi.begin(s.wifi_ssid.c_str(), s.wifi_pass.c_str());
-    sta_start_ms = millis();
-    logbuf::logf("wifi: connecting to \"%s\"", s.wifi_ssid.c_str());
+  if (settings::get().disable_wifi_on_usb) {
+    wifi_boot_wait_ms = millis();
   } else {
-    startAp();
-    startServices();
+    startWifi();
   }
 }
 
+bool setUsbActive(bool active) {
+  if (!setWifiSuspended(active && settings::get().disable_wifi_on_usb)) return false;
+  usb_active = active;
+  return true;
+}
+
 void update() {
-  bool connected = staConnected();
+  const Settings &s = settings::get();
+  const bool suspend = usb_active && s.disable_wifi_on_usb;
+  const uint32_t now = millis();
+  if (suspend != wifi_suspended && now - last_wifi_mode_attempt_ms >= kWifiModeRetryMs) {
+    if (!setWifiSuspended(suspend)) logbuf::line("wifi: could not suspend Wi-Fi for USB");
+  }
+  if (wifi_suspended) return;
+  if (!wifi_started) {
+    if (s.disable_wifi_on_usb && now - wifi_boot_wait_ms < kUsbBootGraceMs) return;
+    startWifi();
+    return;
+  }
+
+  const bool connected = staConnected();
   if (connected && !was_connected) {
     logbuf::logf("wifi: connected, IP %s, RSSI %d dBm", WiFi.localIP().toString().c_str(), WiFi.RSSI());
     startServices();
-    if (ap_active) ap_off_at_ms = millis() + kApOffAfterConnectMs;
   } else if (!connected && was_connected) {
     logbuf::line("wifi: disconnected, retrying");
   }
   was_connected = connected;
 
-  if (!connected && !ap_active && settings::get().wifi_ssid.length() &&
-      millis() - sta_start_ms > kStaTimeoutMs) {
-    logbuf::line("wifi: could not connect, opening the access point");
+  const bool fallback = !connected && (s.wifi_ssid.isEmpty() || now - sta_start_ms > kStaTimeoutMs);
+  if (!ap_active && (!s.disable_hotspot_on_sta || fallback) &&
+      now - last_ap_attempt_ms >= kWifiModeRetryMs) {
+    if (fallback && s.wifi_ssid.length()) logbuf::line("wifi: could not connect, opening the access point");
     startAp();
-    startServices();
+    if (ap_active) startServices();
   }
-  if (ap_active && connected && ap_off_at_ms && (int32_t)(millis() - ap_off_at_ms) > 0) {
+  if (!ap_active || !connected || !s.disable_hotspot_on_sta) {
+    ap_off_at_ms = 0;
+  } else if (!ap_off_at_ms) {
+    ap_off_at_ms = now + kApOffAfterConnectMs;
+  } else if (static_cast<int32_t>(now - ap_off_at_ms) >= 0) {
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_STA);
     ap_active = false;
@@ -320,7 +397,20 @@ String ipString() {
   return "";
 }
 
+void appendStatusJson(String &out) {
+  const bool wifi_enabled = wifi_started && !wifi_suspended;
+  const bool connected = wifi_enabled && staConnected();
+  const char *mode = !wifi_enabled ? "off" : ap_active ? (connected ? "sta+ap" : "ap") : "sta";
+  out += ",\"fw\":\"" PBF_FW_VERSION "\"";
+  out += ",\"pressure\":" + String(settings::get().pressure_level);
+  out += ",\"wifi_mode\":\"" + String(mode) + "\"";
+  out += ",\"ip\":\"" + (wifi_enabled ? ipString() : String()) + "\"";
+  out += ",\"rssi\":" + String(connected ? WiFi.RSSI() : 0);
+  out += ",\"uptime\":" + String(millis() / 1000);
+}
+
 String shortStatus() {
+  if (usb_active) return "USB";
   if (staConnected()) return WiFi.localIP().toString();
   if (ap_active) return "AP " + ap_ssid;
   return settings::get().wifi_ssid.length() ? "WiFi..." : "no WiFi";

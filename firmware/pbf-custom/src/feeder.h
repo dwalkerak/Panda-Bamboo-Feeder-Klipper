@@ -12,12 +12,16 @@ void update();  // call from loop()
 // Console hooks (same as the keys, but usable over serial)
 // Action commands return an empty string when accepted, or the reason for refusal.
 String cmdLoad();
-String cmdUnload();
+String cmdUnload(bool runout = false, bool stop_at_hub = false);
+void applyRefillHold();
 void cmdStop();
+String cmdChangeState(const String &action);
+void onUsbLinkLost();
+bool idleForRestart();
 String cmdMove(float mm);
-void cmdFeedDistance(float mm);    // like a load, for an arbitrary distance
-void cmdUnloadDistance(float mm);  // retract at most mm (stops early when the tip leaves the gear)
-void cmdHold(bool feed);           // web "hold" button: call repeatedly while pressed
+String cmdFeedDistance(float mm);    // like a load, for an arbitrary distance
+String cmdUnloadDistance(float mm);  // retract at most mm (stops early when the tip leaves the gear)
+String cmdHold(bool feed);           // web "hold" button: call repeatedly while pressed
 void cmdHoldStop();
 // Release the drive gear so the printer can pull the filament itself (tip forming / unload),
 // or grip it again. Normally driven by [gcode_macro PBF] variable "mode" on the printer.
@@ -31,6 +35,7 @@ void cmdPressureTest();
 void cmdBufferTest();
 // First install: the buffer test, then the pressure test with the new parking amount.
 void cmdFullTest();
+String cmdUsbSetupTest(const String &action);
 // Any of the three again while one runs stops it.
 void cmdNotifyTest();
 void setVerbose(bool on);

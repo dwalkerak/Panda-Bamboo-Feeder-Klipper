@@ -84,6 +84,19 @@ TelemetryPost info_post;
 SemaphoreHandle_t lock = nullptr;
 QueueHandle_t gcode_queue = nullptr;
 Snapshot shared;              // guarded by lock
+std::atomic<bool> usb_active{false};
+Snapshot usb_printer;          // guarded by lock
+hub::TimedReading usb_hub;    // guarded by lock
+uint32_t usb_printer_ms = 0;
+struct UsbGcode {
+  uint32_t id;
+  char script[kGcodeLen];
+};
+constexpr size_t kUsbQueueSize = 4;
+UsbGcode usb_queue[kUsbQueueSize];
+size_t usb_head = 0;
+size_t usb_count = 0;
+uint32_t usb_next_id = 0;
 hub::RemoteReading remote_hub; // guarded by lock
 String remote_hub_source;      // task only
 uint32_t last_ok_ms = 0;      // guarded by lock
@@ -118,6 +131,7 @@ String baseUrl() { return "http://" + link_cfg.host + ":" + String(link_cfg.port
 // Every request goes through here so the API key rides along. HTTPClient drops added headers at
 // end(), so it has to be added each time.
 bool openRequest(HTTPClient &http, const String &path, uint32_t timeout_ms) {
+  if (usb_active.load()) return false;
   http.setTimeout(timeout_ms);
   if (!http.begin(baseUrl() + path)) return false;
   if (link_cfg.api_key.length()) http.addHeader("X-Api-Key", link_cfg.api_key);
@@ -515,6 +529,13 @@ void task(void *) {
   HTTPClient status_http;
   status_http.setConnectTimeout(kStatusConnectTimeoutMs);
   for (;;) {
+    if (usb_active.load()) {
+      http.end();
+      status_http.end();
+      discardGcode();
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
     Link cfg = settings::link();
     const bool printer_changed = cfg.host != link_cfg.host || cfg.port != link_cfg.port;
     if (printer_changed) {
@@ -539,7 +560,8 @@ void task(void *) {
     }
     link_cfg = std::move(cfg);
     const bool macro_link = !link_cfg.macro_link_name.isEmpty();
-    const bool read_remote_hub = macro_link && !link_cfg.direct_hub && !physicalHubConnected();
+    const bool read_remote_hub = link_cfg.remote_hub_enabled && macro_link &&
+                                 !link_cfg.direct_hub && !physicalHubConnected();
     if (!read_remote_hub && !remote_hub_source.isEmpty()) updateRemoteHub(JsonObjectConst());
     if (!link_cfg.enabled || link_cfg.host.isEmpty() || WiFi.status() != WL_CONNECTED) {
       if (macro_link) {
@@ -636,9 +658,11 @@ void begin() {
 
 Snapshot snapshot() {
   xSemaphoreTake(lock, portMAX_DELAY);
-  Snapshot s = shared;
-  s.age_ms = last_ok_ms ? millis() - last_ok_ms : UINT32_MAX;
-  s.fresh = last_ok_ms && s.age_ms < kStaleMs;
+  const bool wired = usb_active.load();
+  Snapshot s = wired ? usb_printer : shared;
+  const uint32_t updated = wired ? usb_printer_ms : last_ok_ms;
+  s.age_ms = updated ? millis() - updated : UINT32_MAX;
+  s.fresh = updated && s.age_ms < kStaleMs;
   xSemaphoreGive(lock);
   return s;
 }
@@ -649,13 +673,67 @@ bool isPrinting() {
 }
 
 bool automationAllowed() {
-  return !settings::get().macro_link_enabled || automationAllowed(snapshot());
+  return automationAllowed(snapshot());
 }
 
 bool automationAllowed(const Snapshot &s) {
+  if (s.via_usb) {
+    return s.selection_ready && s.klippy_ready && s.fresh && s.print_state != PrintState::kUnknown;
+  }
   const Settings &cfg = settings::get();
   return !cfg.macro_link_enabled || (cfg.k1_enabled && s.selection_ready && s.fresh);
 }
+
+void setUsbActive(bool active) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  const PrintState last_state = active ? shared.print_state : usb_printer.print_state;
+  usb_printer = Snapshot();
+  usb_printer.via_usb = true;
+  usb_printer.print_state = last_state;
+  usb_printer_ms = 0;
+  usb_hub = hub::TimedReading();
+  if (!active) {
+    const uint32_t next_generation = shared.selection_generation + 1;
+    shared = Snapshot();
+    shared.selection_generation = next_generation;
+    shared.print_state = last_state;
+    last_ok_ms = 0;
+    remote_hub = hub::RemoteReading();
+  }
+  discardUsbGcode();
+  discardGcode();
+  usb_active.store(active);
+  xSemaphoreGive(lock);
+}
+
+void updateUsbPrinter(const Snapshot &printer, hub::State remote) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  const PrintState last_state = usb_printer.print_state;
+  usb_printer = printer;
+  usb_printer.via_usb = true;
+  if (!printer.klippy_ready && printer.print_state == PrintState::kUnknown) {
+    usb_printer.print_state = last_state;
+  }
+  usb_printer_ms = millis();
+  usb_hub.refresh(remote, usb_printer_ms);
+  xSemaphoreGive(lock);
+}
+
+bool peekUsbGcode(uint32_t &id, const char *&script) {
+  if (!usb_count) return false;
+  id = usb_queue[usb_head].id;
+  script = usb_queue[usb_head].script;
+  return true;
+}
+
+bool acknowledgeUsbGcode(uint32_t id) {
+  if (!usb_count || usb_queue[usb_head].id != id) return false;
+  usb_head = (usb_head + 1) % kUsbQueueSize;
+  --usb_count;
+  return true;
+}
+
+void discardUsbGcode() { usb_head = usb_count = 0; }
 
 void acknowledgeIdle(uint32_t generation) { idle_generation.store(generation); }
 
@@ -676,6 +754,12 @@ void reportActionState(const char *state) {
 }
 
 hub::State remoteHubState() {
+  if (usb_active.load()) {
+    xSemaphoreTake(lock, portMAX_DELAY);
+    const auto reading = usb_hub.state(millis());
+    xSemaphoreGive(lock);
+    return reading;
+  }
   const Settings &cfg = settings::get();
   if (!cfg.macro_link_enabled || !cfg.k1_enabled || !cfg.remote_hub_address.isEmpty() ||
       physicalHubConnected()) {
@@ -688,9 +772,20 @@ hub::State remoteHubState() {
 }
 
 void sendGcode(const char *script, bool quiet) {
-  if (!gcode_queue || !settings::get().k1_enabled) return;
   const Snapshot s = snapshot();
   if (!automationAllowed(s)) return;
+  if (s.via_usb) {
+    if (usb_count == kUsbQueueSize) {
+      logbuf::line("printer: USB G-code queue full, dropped");
+      return;
+    }
+    auto &item = usb_queue[(usb_head + usb_count) % kUsbQueueSize];
+    item.id = ++usb_next_id;
+    snprintf(item.script, sizeof(item.script), "%s", script);
+    ++usb_count;
+    return;
+  }
+  if (!gcode_queue || !settings::get().k1_enabled) return;
   GcodeItem item;
   strncpy(item.script, script, kGcodeLen - 1);
   item.script[kGcodeLen - 1] = '\0';
@@ -703,7 +798,7 @@ void sendGcode(const char *script, bool quiet) {
   }
 }
 
-bool gcodeBusy() { return gcode_pending > 0; }
+bool gcodeBusy() { return usb_active.load() ? usb_count > 0 : gcode_pending > 0; }
 
 String sensorsJson() {
   xSemaphoreTake(lock, portMAX_DELAY);
@@ -731,9 +826,13 @@ const char *printStateName(PrintState s) {
 }
 
 String statusText() {
-  const Settings &cfg = settings::get();
-  if (!cfg.k1_enabled) return "off";
-  Snapshot s = snapshot();
+  const Snapshot s = snapshot();
+  if (s.via_usb) {
+    if (!s.fresh || !s.klippy_ready) return "USB: waiting for printer";
+    if (!s.selection_ready) return "USB: feeder not selected";
+    return String("USB: ") + printStateName(s.print_state);
+  }
+  if (!settings::get().k1_enabled) return "off";
   if (!automationAllowed(s)) {
     return auth_code ? "unauthorized" : "feeder not selected";
   }

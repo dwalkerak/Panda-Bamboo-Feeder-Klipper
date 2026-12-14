@@ -10,40 +10,107 @@
 <body>
   <main>
     <header>
-      <p>Bamboo Force Feeder</p>
-      <h1>Panda-BFF</h1>
+      <div class="header-row">
+        <p>Panda-BFF<span id="feeder-software-version"></span></p>
+        <label for="language"><span class="setting-caption">Language</span>
+          <select id="language" title="Language for the selected feeder's Wi-Fi UI and notifications" disabled>
+            <option value="">Select a Connected Feeder</option>
+            <option value="en">English</option>
+            <option value="zh">繁體中文</option>
+          </select>
+        </label>
+      </div>
+      <p id="language-notice" class="notice" role="status"></p>
+      <h1>Bamboo: Force Feeder</h1>
     </header>
     <section aria-labelledby="printer-title">
-      <h2 id="printer-title">Printer</h2>
+      <div class="section-heading">
+        <h2 id="printer-title">Printer</h2>
+        <button id="scan" type="button" disabled>Scan USB</button>
+      </div>
       <dl>
         <div><dt>Moonraker</dt><dd id="connection">Loading</dd></div>
         <div><dt>Klipper</dt><dd id="klipper">—</dd></div>
-        <div><dt>Print state</dt><dd id="print-state">—</dd></div>
-        <div><dt>File</dt><dd id="filename">—</dd></div>
+        <div><dt>Print State</dt><dd id="print-state">—</dd></div>
+        <div><dt>File</dt><dd id="filename">None</dd></div>
       </dl>
+      <p id="scan-status" class="notice" role="status"></p>
     </section>
     <section aria-labelledby="feeder-title">
-      <h2 id="feeder-title">Feeder assignments</h2>
-      <p id="usb-help">USB status will be available when feeder firmware and serial transport support are added.</p>
-      <form id="assignments">
-        <div id="rows"></div>
-        <p id="empty" hidden>No feeders assigned.</p>
-        <div class="actions">
-          <button id="add" type="button" disabled>Add feeder</button>
-          <button id="save" type="submit" disabled>Save assignments</button>
-        </div>
-      </form>
-      <p id="notice" role="status"></p>
+      <h2 id="feeder-title">Feeders</h2>
+      <div id="feeder-tabs" role="tablist" aria-label="Feeders" hidden></div>
+      <p id="feeder-order-status" class="notice" role="status" hidden></p>
+      <p id="empty">Loading feeders…</p>
+      <div id="feeder-panel" role="tabpanel" hidden></div>
     </section>
   </main>
-  <template id="row">
-    <fieldset class="feeder">
-      <legend></legend>
-      <label>Feeder name <input name="name" required maxlength="32" pattern="[a-zA-Z][a-zA-Z0-9_]{0,31}" placeholder="primary"></label>
-      <label>Hardware ID <input name="hardware_id" required maxlength="128" spellcheck="false"></label>
-      <span class="usb-status" aria-describedby="usb-help"></span>
-      <button class="remove" type="button">Remove</button>
-    </fieldset>
+  <dialog id="simulate-runout-dialog" aria-labelledby="simulate-runout-title">
+    <form method="dialog">
+      <h2 id="simulate-runout-title">Simulate Runout</h2>
+      <p class="runout-test-route"></p>
+      <p>This test pauses the print and moves filament. Enable Pause on Runout for this feeder to trigger a handoff during a real runout.</p>
+      <label>Outgoing Retraction
+        <select name="stop">
+          <option value="HUB">Stop at Hub</option>
+          <option value="IN2">Full Unload</option>
+        </select>
+      </label>
+      <p>Full Unload requires IN2 to clear. A continuous strand back to the spool may prevent it.</p>
+      <button value="cancel" autofocus>Cancel</button>
+      <button value="start">Run Test</button>
+    </form>
+  </dialog>
+  <template id="feeder-template">
+    <div class="feeder-status">
+      <div class="feeder-heading">
+        <strong class="connection-status"></strong>
+        <div class="hardware-id"></div>
+        <label class="toggle-field enabled-field">
+          <input name="enabled" type="checkbox">
+          <span class="setting-caption">Enabled</span>
+        </label>
+      </div>
+      <ul class="pills sensor-pills" aria-label="Live Sensors"></ul>
+      <ul class="pills device-pills" aria-label="Motor, Feeder, and Connection Status"></ul>
+    </div>
+    <div class="host-runout-settings">
+      <label class="toggle-field runout-setting">
+        <input name="pause_on_runout" type="checkbox" data-host-setting disabled>
+        <span class="setting-caption">Pause on Runout</span>
+      </label>
+      <p class="runout-status notice" role="status"></p>
+    </div>
+    <form class="device-settings">
+      <label class="feeder-name"><span class="setting-caption">Feeder Name</span>
+        <input name="name" required maxlength="32" pattern="[A-Za-z][A-Za-z0-9_]{0,31}" spellcheck="false">
+      </label>
+      <p class="assignment-notice notice" role="status"></p>
+      <button type="button" class="simulate-runout" hidden>Simulate Runout</button>
+      <p class="simulate-runout-status notice" role="status"></p>
+      <h3>Feeder Settings</h3>
+      <div class="settings-groups feeder-diagnostics"></div>
+      <div class="settings-groups editable-settings" hidden></div>
+      <div class="settings-footer">
+        <button type="submit" class="settings-save" disabled>Save Settings</button>
+        <button type="submit" class="settings-save-restart" disabled>Save and Restart</button>
+        <button type="button" class="settings-restart" disabled>Restart</button>
+      </div>
+      <p class="restart-notice notice" role="status"></p>
+    </form>
+    <p class="settings-notice notice" role="status"></p>
   </template>
+  <template id="feeder-log-template">
+    <details class="diagnostics-log" open>
+      <summary>Feeder Log</summary>
+      <textarea aria-label="Feeder Log" readonly></textarea>
+      <div class="log-controls">
+        <button type="button" class="clear-log" disabled>Clear Log</button>
+        <label><span class="setting-caption">Display Lines</span><input type="number" min="50" max="500" step="1" required data-host-setting data-log-setting="display_lines" disabled></label>
+        <label><span class="setting-caption">Retention Days</span><input type="number" min="0" step="1" required data-host-setting data-log-setting="retention_days" disabled></label>
+      </div>
+      <p class="log-notice notice" role="status"></p>
+    </details>
+  </template>
+  <div id="setting-help-tooltip" role="tooltip" hidden></div>
 </body>
 </html>

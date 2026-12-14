@@ -22,6 +22,7 @@ struct Settings {
   uint16_t hub_main_unload_extra_mm = 80;
   bool macro_link_enabled = false;  // use Klipper's feeder selection and report telemetry
   String macro_link_name = "pbf";
+  bool remote_hub_enabled = true;
   String remote_hub_address;  // peer IPv4 address, empty uses the Klipper hub link
   uint16_t stuck_mm = 80;       // feeding this far without the carriage returning = stuck
   uint8_t overfeed_mm = 8;      // fed after the carriage leaves its rest position: how much slack
@@ -65,7 +66,8 @@ struct Settings {
   // Empty = pick one from the printer's object list, "none" = do not use a sensor.
   String sensor;
   bool lock_printing = true;     // keys and web moves disabled while the printer is printing
-  bool pause_on_stuck = true;    // send PAUSE + push notification on a stuck alarm
+  bool pause_on_stuck = true;    // send PAUSE on a stuck or no-feed alarm
+  bool notify_on_stuck = true;   // send a push notification on a stuck or no-feed alarm
   uint16_t nofeed_mm = 100;      // printing, and the printer has extruded this much without the
                                  // buffer ever emptying: the filament is not coming through the
                                  // feeder, alarm like a jam. 0 = off.
@@ -87,6 +89,10 @@ struct Settings {
                                  // of Traditional Chinese (the OLED and the log are English anyway)
   String wifi_ssid;             // empty = not configured (imported from the stock firmware once)
   String wifi_pass;
+  String hotspot_ssid;           // empty uses the generated PBF-xxxx name
+  String hotspot_password;       // empty uses the factory hotspot password
+  bool disable_hotspot_on_sta = true;
+  bool disable_wifi_on_usb = true;
 };
 
 // What the Moonraker task needs. It runs on the other core, so it takes a copy (see link())
@@ -102,6 +108,7 @@ struct Link {
   String api_key;
   String sensor;
   String macro_link_name;    // empty when Macro Link is disabled
+  bool remote_hub_enabled = true;
   bool direct_hub = false;
 };
 

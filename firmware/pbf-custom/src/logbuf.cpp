@@ -51,13 +51,16 @@ void appendJsonString(String &out, const char *s) {
   out += '"';
 }
 
-uint32_t appendJsonSince(uint32_t since, String &out, size_t max_lines) {
+uint32_t appendJsonSince(uint32_t since, String &out, size_t max_lines, bool newest_only) {
   portENTER_CRITICAL(&ring_mux);
   uint32_t end = next_seq;
   portEXIT_CRITICAL(&ring_mux);
   uint32_t oldest = end > kLines ? end - kLines : 0;
-  if (since < oldest) since = oldest;
-  if (end - since > max_lines) since = end - max_lines;
+  if (since < oldest || since > end) since = oldest;
+  if (end - since > max_lines) {
+    if (newest_only) since = end - max_lines;
+    else end = since + max_lines;
+  }
   out += '[';
   char buf[kLineLen];
   for (uint32_t seq = since; seq < end; seq++) {

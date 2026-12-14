@@ -161,7 +161,7 @@ gcode:
 
     {% if not name %}
         {action_raise_error("No feeder selected")}
-    {% elif action not in ('load', 'unload', 'move', 'free', 'follow', 'stop') %}
+    {% elif action not in ('load', 'unload', 'move', 'free', 'follow', 'stop', 'stage', 'ready', 'recover', 'preload') %}
         {action_raise_error("Unknown feeder action: " ~ action)}
     {% elif info.active is not sameas true %}
         {action_raise_error("Feeder " ~ name ~ " is not selected and active")}
@@ -185,3 +185,5 @@ Use `PBF_MOVE MM=25` to feed 25 mm or `PBF_MOVE MM=-10` to retract 10 mm. Both c
 Run `_PBF_ACTION ACTION=follow` to arm bidirectional tracking on the selected feeder for up to 60 seconds. Start with filament at IN2 and the printer idle or paused. The feeder grips the gear if it was in FREE, then waits for fresh Moonraker extruder motion. Its motor runs only while the extruder is moving, and buffer top-ups are suspended while the command is armed.
 
 Run `_PBF_ACTION ACTION=stop` or use the feeder's Stop control to halt the current feeder action. Stop also disarms Follow. If it clears an alarm while there is filament at IN2, the feeder returns to STAGED so you can choose to load or retract. Follow also ends on stale printer motion data, deselection, loss of filament at IN2, or when the print resumes.
+
+Use `_PBF_ACTION ACTION=stage` to pause automatic buffer refills. `_PBF_ACTION ACTION=ready` resumes the buffer when the feeder can verify that filament is still in place after leaving READY. Both actions can leave FREE or FOLLOW when the printer is idle and its extruder is stopped. `_PBF_ACTION ACTION=preload` retries gripping filament from PUSH IN and preloads once the gear sensor sees it. `_PBF_ACTION ACTION=recover` clears ERROR or STUCK while the printer is idle or paused. Recovery settles from the feeder sensors and leaves a feeder with filament at IN2 in STAGED.

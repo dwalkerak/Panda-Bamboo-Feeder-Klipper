@@ -2,13 +2,13 @@
 set -eu
 
 if [ "$#" -lt 2 ]; then
-    echo "Usage: pbf-action.sh <IPv4 address> <load|unload|move|free|follow|stop> [mm]" >&2
+    echo "Usage: pbf-action.sh <IPv4 address> <load|unload|move|free|follow|stop|stage|ready|recover|preload> [mm]" >&2
     exit 2
 fi
 
 action=$2
 case "$action:$#" in
-    load:2|unload:2|move:3|free:2|follow:2|stop:2) ;;
+    load:2|unload:2|move:3|free:2|follow:2|stop:2|stage:2|ready:2|recover:2|preload:2) ;;
     *) echo "Invalid feeder action or argument count: $action" >&2; exit 2 ;;
 esac
 

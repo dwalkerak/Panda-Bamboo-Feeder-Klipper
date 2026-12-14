@@ -12,10 +12,12 @@ namespace moonraker {
 enum class PrintState : uint8_t { kUnknown, kStandby, kPrinting, kPaused, kComplete, kCancelled, kError };
 
 struct Snapshot {
+  bool via_usb = false;
   // Incremented when automatic operation is revoked. The feeder acknowledges this
   // generation after halting on its own core.
   uint32_t selection_generation = 1;
   bool selection_ready = false;
+  bool refill_held = false;   // USB handoff hold on automatic buffer motion
   bool fresh = false;          // last successful poll is recent (see kStaleMs)
   bool klippy_ready = false;
   PrintState print_state = PrintState::kUnknown;
@@ -43,6 +45,12 @@ struct Snapshot {
 };
 
 void begin();
+// The USB side runs on the feeder loop. The network task does not use these queues.
+void setUsbActive(bool active);
+void updateUsbPrinter(const Snapshot &printer, hub::State remote);
+bool peekUsbGcode(uint32_t &id, const char *&script);
+bool acknowledgeUsbGcode(uint32_t id);
+void discardUsbGcode();
 Snapshot snapshot();
 bool isPrinting();  // fresh data and print_stats.state == printing
 bool automationAllowed(const Snapshot &s);

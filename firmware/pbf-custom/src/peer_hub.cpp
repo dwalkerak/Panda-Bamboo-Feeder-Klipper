@@ -5,6 +5,7 @@
 #include <WiFi.h>
 
 #include "io.h"
+#include "moonraker.h"
 #include "settings.h"
 
 namespace peer_hub {
@@ -61,7 +62,7 @@ void task(void *) {
   filter["hub"]["ext"] = true;
   String address;
   for (;;) {
-    const String configured = settings::remoteHubAddress();
+    const String configured = moonraker::snapshot().via_usb ? String() : settings::remoteHubAddress();
     if (address != configured) {
       address = configured;
       publish(address, hub::State::kUnavailable, millis());

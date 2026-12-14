@@ -1,10 +1,12 @@
 #include "settings.h"
 #include "config.h"
 #include "moonraker.h"
+#include "usb_lease.h"
 #include "io.h"
 #include "ui.h"
 #include "motor.h"
 #include <cerrno>
+#include <cstdarg>
 #include <math.h>
 #include <iostream>
 #include <vector>
@@ -67,6 +69,7 @@ bool isMoving() { return moving; }
 bool driverOk() { return true; }
 void stop() { moving = false; }
 void halt() { moving = false; }
+void release() { moving = false; }
 void setCurrentMa(uint16_t, uint16_t) {}
 float moveDistanceMm() { return 10; }
 int moves = 0;
@@ -107,6 +110,16 @@ enum class State { kReady, kFree, kFeeding, kStaged, kInserting, kPreload, kLoad
 enum class PtestPhase { kOff, kHeat };
 enum class BtestPhase { kOff, kDrain, kParkRefill };
 State state = State::kReady;
+struct BufferResumePoint {
+  bool valid = false;
+  float feeder_pos = 0;
+  float extruder_pos = 0;
+};
+BufferResumePoint buffer_resume;
+uint16_t buf_cycles = 0;
+float buf_cycle_mm = 0;
+uint32_t buf_cycle_comb_edges = 0, buf_window_ms = 0, buf_last_cycle_ms = 0;
+constexpr uint32_t kBufSummaryMs = 60000, kBufQuietMs = 30000;
 PtestPhase ptest_phase = PtestPhase::kOff;
 BtestPhase btest_phase = BtestPhase::kOff;
 String ptest_msg, btest_msg, message;
@@ -136,7 +149,15 @@ const Settings &cfg() { return settings::get(); }
 const char *pn() { return "Printer"; }
 const char *tr(const char *zh, const char *) { return zh; }
 uint32_t topUpBlockRemainingMs(uint32_t) { return 0; }
-void logf(const char *, ...) {}
+std::string last_log;
+void logf(const char *format, ...) {
+  char text[160];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(text, sizeof(text), format, args);
+  va_end(args);
+  last_log = text;
+}
 bool canFree() { return !moonraker::isPrinting(); }
 void enterFree(const String &, bool from) { state = State::kFree; free_from_k1 = from; }
 void exitFree(const String &, bool block) { state = State::kReady; free_blocked = block; }
@@ -147,7 +168,12 @@ bool btestOwnsMotor() { return btestActive() && btest_phase != BtestPhase::kPark
 void startPressureTest() {} void startBufferTest() {} void startFullTest() {}
 void applyPressure() {}
 void applyMovePressure() {}
-void enter(State s, const String &msg = "") { state = s; message = msg; }
+void trackBufferResume(State next);
+void enter(State s, const String &msg = "") {
+  trackBufferResume(s);
+  state = s;
+  message = msg;
+}
 void enterAlarm(State s, const String &msg) { enter(s, msg); }
 void settle() { enter(io::value.in2 ? State::kReady : State::kEmpty); }
 void exitStandby(const String &) { enter(State::kReady); }
@@ -156,8 +182,16 @@ bool distance_move_is_local = false;
 void startLoad(float, bool, bool from_key = false) {
   ++loads; state = State::kLoading; motor::moving = true; distance_move_is_local = from_key;
 }
-void startUnload(float, bool, bool from_key = false) {
+bool unload_runout = false;
+bool unload_at_hub = false, manual_standby = false;
+uint32_t manual_buffer_reset = 0, runout_event = 0;
+bool runout_used_known = false, runout_waiting_for_gear = false, refill_assist = false, tail_passed = false;
+float runout_used = 0;
+const char *unload_result = "";
+void startUnload(float, bool, bool from_key = false, bool runout = false, bool stop_at_hub = false) {
   ++unloads; state = State::kUnloading; motor::moving = true; distance_move_is_local = from_key;
+  unload_runout = runout;
+  unload_at_hub = stop_at_hub;
 }
 io::Sensors prev{};
 constexpr uint32_t kInsertTimeoutMs = 15000;
@@ -232,6 +266,14 @@ void settingsCases() {
   check(settings::set("nofeed_mm", "0", false), "zero disables no-feed watch");
   check(!settings::set("nofeed_mm", "1", false), "no-feed threshold gap rejected");
   check(settings::set("nofeed_mm", "30", false), "no-feed minimum accepted");
+  check(settings::set("pause_on_stuck", "0", false) &&
+            !settings::get().pause_on_stuck && settings::get().notify_on_stuck,
+        "turning off jam pause leaves jam notifications enabled");
+  check(settings::set("notify_on_stuck", "0", false) &&
+            settings::set("pause_on_stuck", "1", false) &&
+            settings::get().pause_on_stuck && !settings::get().notify_on_stuck,
+        "jam pause can be enabled independently of notifications");
+  settings::set("notify_on_stuck", "1", false);
   check(settings::set("english", "1", false) && settings::get().english, "English can be chosen");
   check(settings::set("english", "0", false) && !settings::get().english, "and Chinese again");
   check(settings::set("move_level", "0", false), "zero move level keeps inheritance");
@@ -433,6 +475,7 @@ void resetKeys(State initial) {
   moonraker::value.print_state = moonraker::PrintState::kStandby;
   io::value = {true, true, false, false};
   state = initial;
+  buffer_resume = {};
   ptest_phase = PtestPhase::kOff;
   btest_phase = BtestPhase::kOff;
   up_click_pending = back_click_pending = up_stop_press = up_click_stopped = false;
@@ -635,6 +678,7 @@ void beginUnload(float limit, bool full, bool from_loaded) {
   unload_full = full;
   unload_from_loaded = from_loaded;
   unload_past_gear = false;
+  unload_runout = false;
   io::hub_value = hub::State::kUnavailable;
   armHubUnload();
 }
@@ -646,6 +690,19 @@ void unloadTo(float moved, bool in2) {
 }
 
 void unloadCases() {
+  beginUnload(520, true, false);
+  unload_runout = true;
+  check(!settings::get().stop_unload_at_in2, "configured IN2 stop is off for the runout override test");
+  unloadTo(125, true);
+  check(motor::moving, "runout continues while IN2 detects filament");
+  unloadTo(126, false);
+  check(state == State::kUnloaded && !motor::moving && message == "stopped at IN2",
+        "runout halts on the first cleared IN2 sample without the normal extra pull");
+  beginUnload(520, true, false);
+  unload_runout = true;
+  unloadTo(520, true);
+  check(state == State::kStaged && !motor::moving && std::string(unload_result) == "distance_limit",
+        "runout reports a retryable distance limit when IN2 has not cleared");
   settings::current = Settings();
   settings::get().unload_mm = 300;
   settings::get().unload_measured_mm = 500;
@@ -1100,7 +1157,7 @@ void macroSelectionCases() {
   io::value = {true, true, false, false};
   moonraker::value = selection;
   check(cmdLoad() == "Feeder is not selected and active in Klipper." &&
-            cmdUnload() == "Feeder is not selected and active in Klipper." && !motor::moving,
+            cmdUnload(false, false) == "Feeder is not selected and active in Klipper." && !motor::moving,
         "an unselected feeder refuses remote load and unload");
 
   moonraker::value.selection_ready = moonraker::value.fresh = true;
@@ -1122,7 +1179,7 @@ void macroSelectionCases() {
 
   motor::moving = false;
   state = State::kReady;
-  check(cmdUnload().isEmpty() && state == State::kUnloading && motor::moving,
+  check(cmdUnload(false, false).isEmpty() && state == State::kUnloading && motor::moving,
         "remote unload starts a full unload");
   check(suspendUnselected(selection) && state == State::kUnloading && motor::moving,
         "an accepted remote unload continues when Moonraker goes stale");
@@ -1188,6 +1245,28 @@ void directHubCases() {
   reading = hubReading(State::kEmpty);
   check(reading.source == Source::kLocal && reading.state == State::kEmpty,
         "a local hub takes priority over the direct peer");
+  check(settings::set("remote_hub_enabled", "0", false) &&
+            settings::get().remote_hub_address == "192.168.1.96" &&
+            hubReading(State::kUnavailable).source == Source::kNone,
+        "disabling remote hub ignores a direct peer without clearing its address");
+  check(hubReading(State::kEmpty).source == Source::kLocal,
+        "disabling remote hub keeps the physical hub available");
+  const bool was_usb = moonraker::value.via_usb;
+  moonraker::value.via_usb = true;
+  check(hubReading(State::kUnavailable).source == Source::kNone,
+        "disabling remote hub ignores USB shared readings");
+  moonraker::value.via_usb = false;
+  check(settings::set("remote_hub_address", "", false) &&
+            hubReading(State::kUnavailable).source == Source::kNone,
+        "disabling remote hub ignores the Klipper shared hub");
+  check(settings::set("remote_hub_address", "192.168.1.96", false) &&
+            settings::set("remote_hub_enabled", "1", false) &&
+            hubReading(State::kUnavailable).source == Source::kDirect,
+        "re-enabling remote hub uses the stored peer address");
+  moonraker::value.via_usb = true;
+  check(hubReading(State::kUnavailable).source == Source::kRemote,
+        "re-enabling remote hub restores USB shared readings");
+  moonraker::value.via_usb = was_usb;
   settings::get().remote_hub_address = "192.168.1.98";
   reading = hubReading(State::kUnavailable);
   check(reading.source == Source::kNone && reading.state == State::kUnavailable,
@@ -1210,11 +1289,225 @@ void directHubCases() {
   peer_hub::value = moonraker::remote_hub_value = State::kUnavailable;
 }
 
+void hotspotSettingsCases() {
+  settings::current = Settings();
+  check(settings::get().disable_hotspot_on_sta && settings::get().disable_wifi_on_usb,
+        "legacy hotspot and USB radio policies remain the defaults");
+  check(settings::set("hotspot_ssid", "Feeder Setup", false) &&
+            settings::get().hotspot_ssid == "Feeder Setup",
+        "custom hotspot name is stored separately from the router SSID");
+  check(!settings::set("hotspot_ssid", std::string(33, 'x').c_str(), false) &&
+            settings::get().hotspot_ssid == "Feeder Setup",
+        "reject a hotspot name over 32 bytes without changing the existing name");
+  check(settings::set("hotspot_password", "a valid pass", false) &&
+            settings::get().hotspot_password == "a valid pass",
+        "accept a custom WPA2 hotspot password");
+  for (const char *bad : {"short12", "valid\nnextline", "password\xC3\xA9"}) {
+    check(!settings::set("hotspot_password", bad, false) &&
+              settings::get().hotspot_password == "a valid pass",
+          "reject invalid hotspot passwords without changing the existing password");
+  }
+  check(!settings::set("hotspot_password", std::string(64, 'x').c_str(), false),
+        "reject a hotspot password over 63 bytes");
+  check(settings::set("hotspot_password", "", false) && settings::get().hotspot_password.isEmpty(),
+        "empty hotspot password restores the factory setting");
+  check(settings::set("disable_hotspot_on_sta", "0", false) &&
+            settings::set("disable_wifi_on_usb", "0", false) &&
+            !settings::get().disable_hotspot_on_sta && !settings::get().disable_wifi_on_usb,
+        "both Wi-Fi radio policies can be turned off independently of station settings");
+  settings::current = Settings();
+}
+
+void restartCases() {
+  resetKeys(State::kReady);
+  check(idleForRestart(), "an idle feeder can restart");
+  for (State active : {State::kInserting, State::kPreload, State::kLoading,
+                       State::kUnloading, State::kFollowing}) {
+    resetKeys(active);
+    check(!idleForRestart(), "an active feeder sequence prevents restart even between moves");
+  }
+  resetKeys(State::kFeeding);
+  motor::moving = true;
+  check(!idleForRestart(), "buffer motion prevents a restart");
+  resetKeys(State::kReady);
+  web_hold = true;
+  check(!idleForRestart(), "a held control prevents a restart");
+  resetKeys(State::kReady);
+  ptest_phase = PtestPhase::kHeat;
+  check(!idleForRestart(), "an active setup test prevents restart");
+  resetKeys(State::kReady);
+}
+
+void usbCases() {
+  usb_link::Lease lease;
+  check(!lease.canOpen(3, 0), "USB open requires a prior hello");
+  lease.challenge = 3;
+  lease.last_probe = UINT32_MAX - 10;
+  check(!lease.canOpen(4, 1), "USB open rejects a different challenge");
+  check(lease.canOpen(3, 1), "USB challenge stays valid across time wrap");
+  check(!lease.canOpen(3, 5000), "USB open rejects an expired challenge");
+  lease.open(5, UINT32_MAX - 10);
+  check(!lease.canOpen(3, 1), "USB challenge cannot be reused while session is active");
+  check(!lease.authorizes(4, 1), "USB session rejects the wrong token");
+  check(lease.authorizes(5, 1), "USB session stays valid across time wrap");
+  check(!lease.expired(29988), "USB lease stays open just before 30 seconds");
+  check(!lease.renew(4, 29988), "USB request with the wrong token cannot renew the session");
+  check(lease.expired(29989), "USB lease expires at the 30-second deadline");
+  check(!lease.renew(5, 29989), "USB request at the deadline cannot revive the session");
+  lease.open(6, 1000);
+  check(lease.renew(6, 26000), "Any request with a valid session token renews the USB lease");
+  check(lease.authorizes(6, 31000), "USB request extended the original deadline");
+  check(lease.expired(56000), "USB timeout runs from the last authenticated request");
+
+  settings::current = Settings();
+  moonraker::Snapshot printer;
+  printer.via_usb = true;
+  check(!moonraker::automationAllowed(printer), "USB disables automation before printer data");
+  printer.selection_ready = printer.klippy_ready = printer.fresh = true;
+  check(!moonraker::automationAllowed(printer), "USB cannot move with unknown print state");
+  printer.print_state = moonraker::PrintState::kStandby;
+  check(moonraker::automationAllowed(printer), "USB enables automation when selected and ready");
+  printer.fresh = false;
+  check(!moonraker::automationAllowed(printer), "USB rejects stale printer data");
+}
+
+void stateControlCases() {
+  resetKeys(State::kReady);
+  moonraker::value.klippy_ready = true;
+  test_pos = 100;
+  check(cmdChangeState("stage").isEmpty() && state == State::kStaged && !motor::isMoving(),
+        "stage pauses a ready feeder without moving filament");
+  test_pos -= 2;
+  check(!cmdChangeState("ready").isEmpty() && state == State::kStaged,
+        "resume refuses a feeder backed away from its staged position");
+  test_pos += 2;
+  moonraker::value.ext_sensor_present = true;
+  check(!cmdChangeState("ready").isEmpty(), "resume refuses an empty printer sensor");
+  moonraker::value.ext_sensor = true;
+  check(cmdChangeState("ready").isEmpty() && state == State::kReady && !motor::isMoving(),
+        "resume restores buffer control without commanding a load");
+  enter(State::kPreload);
+  enter(State::kStaged);
+  check(!cmdChangeState("ready").isEmpty(), "a preload cannot become READY through the state control");
+
+  for (auto unavailable : {State::kNoDriver, State::kEmpty, State::kLoading, State::kFeeding,
+                           State::kUnloading}) {
+    enter(unavailable);
+    for (auto command : {"stage", "ready", "standby", "recover", "preload"})
+      check(!cmdChangeState(command).isEmpty() && state == unavailable,
+            "state controls leave protected states alone");
+  }
+  enter(State::kStandby);
+  const auto before_manual_reset = manual_buffer_reset;
+  check(cmdChangeState("ready").isEmpty() && state == State::kReady &&
+        manual_buffer_reset == before_manual_reset + 1, "explicit READY from standby acknowledges recovery");
+  for (auto alarm : {State::kError, State::kStuck}) {
+    enter(alarm);
+    io::alarm_active = true;
+    moonraker::value.print_state = moonraker::PrintState::kPrinting;
+    check(!cmdChangeState("recover").isEmpty() && io::alarm_active, "active print blocks recovery");
+    moonraker::value.print_state = moonraker::PrintState::kPaused;
+    check(cmdChangeState("recover").isEmpty() && state == State::kStaged &&
+              !io::alarm_active && !motor::isMoving(),
+          "paused print allows alarm recovery to STAGED without motion");
+    check(!cmdChangeState("ready").isEmpty(), "alarm recovery does not authorize direct READY");
+  }
+  enter(State::kError);
+  io::value.in1 = io::value.in2 = false;
+  check(cmdChangeState("recover").isEmpty() && state == State::kEmpty,
+        "alarm recovery without filament settles to EMPTY");
+
+  for (auto mode : {State::kFree, State::kFollowing}) {
+    resetKeys(State::kReady);
+    moonraker::value.klippy_ready = true;
+    moonraker::value.extruder_pos = 90;
+    enter(mode);
+    moonraker::value.extruder_pos = 80;
+    check(!cmdChangeState("ready").isEmpty() && state == mode,
+          "READY cannot assume filament is still loaded after printer retraction");
+    moonraker::value.extruder_pos = 91;
+    moonraker::value.extruder_velocity = 4;
+    check(!cmdChangeState("stage").isEmpty() && state == mode,
+          "cannot leave FREE or FOLLOW while extruder is moving");
+    moonraker::value.extruder_velocity = 0;
+    motor::moving = mode == State::kFollowing;
+    follow_command_armed = mode == State::kFollowing;
+    check(cmdChangeState("stage").isEmpty() && state == State::kStaged &&
+              !motor::isMoving() && !follow_command_armed && !free_from_retract,
+          "STAGED cleanly leaves either override once the extruder stops");
+    check(cmdChangeState("ready").isEmpty() && state == State::kReady,
+          "STAGED retains its READY restore point through mode cleanup");
+    enter(mode);
+    motor::moving = mode == State::kFollowing;
+    check(cmdChangeState("ready").isEmpty() && state == State::kReady && !motor::isMoving(),
+          "READY directly leaves either override with a valid loaded path");
+  }
+  resetKeys(State::kInsertWait);
+  moonraker::value.klippy_ready = true;
+  io::value.in2 = false;
+  check(cmdChangeState("preload").isEmpty() && state == State::kInserting && motor::isMoving(),
+        "PUSH IN retries the normal gear-grab path with filament at the inlet");
+  resetKeys(State::kInsertWait);
+  moonraker::value.klippy_ready = true;
+  check(cmdChangeState("preload").isEmpty() && state == State::kPreload && motor::isMoving(),
+        "PUSH IN with filament already at IN2 starts preload rather than a full load");
+  resetKeys(State::kInsertWait);
+  moonraker::value.klippy_ready = true;
+  io::value.in1 = io::value.in2 = false;
+  check(!cmdChangeState("preload").isEmpty() && !motor::isMoving(),
+        "preload retry needs filament at the inlet or gear");
+}
+
+void refillLogCases() {
+  buf_cycles = 1;
+  buf_cycle_mm = 9;
+  buf_cycle_comb_edges = 7;
+  buf_window_ms = 100;
+  buf_last_cycle_ms = 400;
+  flushBufferSummary(70000);
+  check(last_log == "buffer: 1 refill, 9 mm in 0.3 s, comb 7 edges" &&
+            buf_cycles == 0 && buf_cycle_mm == 0 && buf_cycle_comb_edges == 0,
+        "one refill uses singular and clears the burst counters");
+  buf_cycles = 2;
+  buf_cycle_mm = 18;
+  buf_cycle_comb_edges = 11;
+  flushBufferSummary(70000);
+  check(last_log == "buffer: 2 refills, 18 mm in 0.3 s, comb 11 edges",
+        "multiple refills use plural and report the burst edge total");
+}
+
+void runoutHoldCases() {
+  using Print = moonraker::PrintState;
+  moonraker::value.fresh = true;
+  moonraker::value.print_state = Print::kPrinting;
+  moonraker::value.filament_used = 80;
+  state = State::kFeeding;
+  motor::moving = true;
+  const auto before = runout_event;
+  tail_passed = true;
+  enterRunout("filament cleared IN1", true);
+  check(state == State::kTailOut && !motor::moving && runout_event == before + 1 &&
+        runout_waiting_for_gear && !runout_used_known, "IN1 enters RUNOUT before measuring gear clearance");
+  moonraker::value.filament_used = 95;
+  recordRunoutGearClear();
+  check(runout_used_known && !runout_waiting_for_gear && runout_used == 95,
+        "IN2 records printer extrusion separately");
+  state = State::kFeeding;
+  motor::moving = true;
+  applyRefillHold();
+  check(state == State::kReady && !motor::moving, "simulation hold stops a buffer refill");
+  state = State::kUnloading;
+  motor::moving = true;
+  applyRefillHold();
+  check(motor::moving, "simulation hold permits a commanded unload");
+}
+
 int main() {
   settingsCases(); cleanupCases(); menuCases(); freeCases(); keyCases(); alarmRecoveryCases(); followCommandCases(); unloadCases();
   relaxCases(); holdMessageCases(); hubCases(); hubMotionCases(); macroSelectionCases(); remoteHubCases();
-  directHubCases();
+  directHubCases(); hotspotSettingsCases(); restartCases(); usbCases();
+  stateControlCases(); refillLogCases(); runoutHoldCases();
   std::cout << "PASS: " << checks
             << " regression checks (settings/API, cleanup, menu, FREE, manual keys, unload limit, "
-               "cold relax, hold messages, local and remote filament hub, macro selection)\n";
+               "cold relax, hold messages, local and remote filament hub, macro selection, USB lease)\n";
 }

@@ -176,6 +176,12 @@ constexpr uint32_t kVerbosePeriodMs = 250;
 
 State state = State::kEmpty;
 uint32_t state_since = 0;
+struct BufferResumePoint {
+  bool valid = false;
+  float feeder_pos = 0;
+  float extruder_pos = 0;
+};
+BufferResumePoint buffer_resume;
 String message;
 io::Sensors prev{};
 bool verbose = false;
@@ -222,6 +228,10 @@ bool episode_push = false;     // a refill pressure push, not a top-up the print
 // refill assist: from a preload during a print until the printer takes the new filament
 bool runout_used_known = false;
 float runout_used = 0;         // printer filament_used when the old tail left the gear
+bool runout_waiting_for_gear = false;
+uint32_t runout_event = 0;
+uint32_t manual_buffer_reset = 0;
+bool manual_standby = false;
 bool refill_assist = false;
 bool refill_pushing = false;   // the joint is near the extruder, pressure pushes are on
 uint8_t refill_topups = 0;     // printer-driven top-ups since the joint should have passed
@@ -301,6 +311,10 @@ float unload_limit_mm = 0;
 bool unload_past_gear = false;
 float unload_gear_pos = 0;
 bool unload_full = false;   // "unload until empty", so reaching the limit means something jammed
+bool unload_runout = false;
+bool unload_at_hub = false;
+uint32_t unload_sequence = 0;
+const char *unload_result = "";
 bool unload_from_loaded = false;  // started with the filament all the way at the printer
 enum class HubUnloadPhase : uint8_t { kBypass, kWaiting, kExtra };
 HubUnloadPhase hub_unload_phase = HubUnloadPhase::kBypass;
@@ -388,6 +402,7 @@ bool load_from_staged = false;
 // routine buffer top-ups are collapsed into one summary line
 uint16_t buf_cycles = 0;
 float buf_cycle_mm = 0;
+uint32_t buf_cycle_comb_edges = 0;
 uint32_t buf_window_ms = 0;
 uint32_t buf_last_cycle_ms = 0;
 
@@ -456,11 +471,28 @@ bool routineTopUp(State from, State to) {
          (from == State::kFeeding && to == State::kReady);
 }
 
+bool bufferOverride(State s) {
+  return s == State::kStaged || s == State::kFree || s == State::kFollowing;
+}
+
+void trackBufferResume(State next) {
+  if (next == state) return;
+  if (state == State::kReady && bufferOverride(next)) {
+    const auto printer = moonraker::snapshot();
+    buffer_resume.valid = printer.fresh && printer.klippy_ready;
+    buffer_resume.feeder_pos = pos();
+    buffer_resume.extruder_pos = printer.extruder_pos;
+  } else if (!bufferOverride(state) || !bufferOverride(next)) {
+    buffer_resume = {};
+  }
+}
+
 void enter(State s, const String &msg = "") {
   if ((s != state || msg != message) && !(routineTopUp(state, s) && !verbose)) {
     logf("%s -> %s%s%s", stateName(state), stateName(s), msg.length() ? ": " : "", msg.c_str());
   }
   if (s != State::kReady) relaxing = false;  // whatever comes next owns the motor
+  trackBufferResume(s);
   state = s;
   moonraker::reportActionState(stateName(s));
   state_since = millis();
@@ -494,6 +526,13 @@ void enterAlarm(State s, const String &msg) {
   manual_hold = false;
   io::alarm(true);
   enter(s, msg);
+  if (cfg().pause_on_stuck && !testActive() && moonraker::isPrinting()) {
+    if (moonraker::snapshot().via_usb) {
+      moonraker::sendGcode(s == State::kStuck ? "PBF_PAUSE REASON=STUCK" : "PBF_PAUSE REASON=ERROR");
+    } else {
+      moonraker::sendGcode("PAUSE");
+    }
+  }
 }
 
 // Pushing only fills the buffer when the far end is anchored. Once the printer reports its
@@ -520,6 +559,10 @@ bool printerCanAnchor() {
   return k1.ext_sensor;
 }
 
+bool printerLinkEnabled(const moonraker::Snapshot &printer) {
+  return printer.via_usb || (cfg().k1_enabled && !cfg().printer_host.isEmpty());
+}
+
 // A top-up replaces filament the printer used, and a printer whose nozzle target is 0 is not
 // going to use any: it is idle, or running its end-of-print macro, which Klipper still reports as
 // "printing". The carriage can read empty then all the same - the K1's END_PRINT retracts and
@@ -532,9 +575,8 @@ bool printerCanAnchor() {
 // Never having had a reading (or the link turned off) does not count.
 bool printerHeaterOff() {
   if (testActive()) return false;  // the pressure test sets the temperature itself
-  if (!cfg().k1_enabled || cfg().printer_host.isEmpty()) return false;
   moonraker::Snapshot k1 = moonraker::snapshot();
-  return k1.nozzle_known && k1.nozzle_target <= 0;
+  return printerLinkEnabled(k1) && k1.nozzle_known && k1.nozzle_target <= 0;
 }
 
 // While top-ups are held for a cold printer nothing should move the carriage, because the printer
@@ -556,7 +598,7 @@ void heldCarriageTick(const io::Sensors &s) {
   }
   if (!held_announced) {
     held_announced = true;
-    logf("buffer: not topping up, %s heater is off (print ending, or idle); carriage %s", pn(),
+    logf("buffer: not refilling, %s heater is off (print ending, or idle); carriage %s", pn(),
          s.buf_rest ? "home" : "out");
   }
   // Our own moves (FOLLOW, keys) move the carriage too: start a new baseline after them.
@@ -658,8 +700,9 @@ void endHoldMessage(bool topping_up) {
 // lock: the print goes on without Wi-Fi, so only a fresh "not printing" from the printer opens
 // it again (or turning the lock or the K1 link off, or restarting the feeder).
 bool locked() {
-  if (!cfg().lock_printing || !cfg().k1_enabled) return false;
-  return moonraker::snapshot().print_state == moonraker::PrintState::kPrinting;
+  if (!cfg().lock_printing) return false;
+  const auto printer = moonraker::snapshot();
+  return (printer.via_usb || cfg().k1_enabled) && printer.print_state == moonraker::PrintState::kPrinting;
 }
 
 // Tests and the settings menu must not take hardware away from an active print,
@@ -688,20 +731,25 @@ void logLockHeld() {
   else logf("keys unlocked");
 }
 
-// The tail left the drive gear: nothing to push any more, the printer handles the runout.
-void enterRunout(const char *msg) {
-  motor::release();
-  // Where the old tail was when it left the gear, in printer extrusion: a refill uses it to tell
-  // when the joint with the new filament reaches the extruder.
+void recordRunoutGearClear() {
   moonraker::Snapshot k1 = moonraker::snapshot();
   runout_used_known = k1.fresh && k1.print_state == moonraker::PrintState::kPrinting;
   runout_used = k1.filament_used;
+  runout_waiting_for_gear = false;
+}
+
+void enterRunout(const char *msg, bool gear_has_filament = false) {
+  motor::release();
+  runout_used_known = false;
+  runout_waiting_for_gear = gear_has_filament;
+  if (!gear_has_filament) recordRunoutGearClear();
   refill_assist = false;
   enter(State::kTailOut, msg);
-  if (tail_passed && cfg().notify_runout) {
-    String body = String(tr("料尾已離開喂竹器，", "The tail has left the feeder, ")) + pn() +
-                  tr(" 將執行斷料流程", " takes over the runout");
-    moonraker::notify(tr("PBF: 耗材用完", "PBF: filament ran out"), body.c_str());
+  if (tail_passed) {
+    ++runout_event;
+    if (!moonraker::snapshot().via_usb && cfg().notify_runout)
+      moonraker::notify(tr("PBF: 耗材用完", "PBF: filament ran out"),
+                       tr("料尾已離開進料感測器", "The filament cleared the inlet sensor."));
   }
 }
 
@@ -745,6 +793,12 @@ void startLoadMove(float mm) {
 
 hub::Reading hubReading(hub::State local) {
   if (local != hub::State::kUnavailable) return {local, hub::Source::kLocal};
+  if (!cfg().remote_hub_enabled) return {hub::State::kUnavailable, hub::Source::kNone};
+  const auto printer = moonraker::snapshot();
+  if (printer.via_usb) {
+    const auto remote = moonraker::remoteHubState();
+    return {remote, remote == hub::State::kUnavailable ? hub::Source::kNone : hub::Source::kRemote};
+  }
   const auto &address = cfg().remote_hub_address;
   if (!address.isEmpty()) {
     const auto direct = peer_hub::state(address);
@@ -819,18 +873,25 @@ void armHubUnload() {
 }
 
 // Pulls the filament back until a configured stop, or for at most `limit_mm` before the stop.
-void startUnload(float limit_mm, bool full, bool continue_locally = false) {
+void startUnload(float limit_mm, bool full, bool continue_locally = false, bool runout = false,
+                 bool stop_at_hub = false) {
   applyMovePressure();
   distance_move_is_local = continue_locally;
   unload_full = full;
+  unload_runout = runout;
+  unload_at_hub = stop_at_hub;
+  ++unload_sequence;
+  unload_result = "moving";
   // Only a full unload that starts at the printer measures the whole path.
   moonraker::Snapshot k1 = moonraker::snapshot();
-  unload_from_loaded = full && (state == State::kReady || state == State::kFeeding) &&
+  unload_from_loaded = full && !runout && (state == State::kReady || state == State::kFeeding) &&
                        (!k1.fresh || !k1.ext_sensor_present || k1.ext_sensor);
   unload_start_pos = pos();
   unload_limit_mm = limit_mm;
   unload_past_gear = false;
   armHubUnload();
+  if (runout) hub_unload_phase = HubUnloadPhase::kBypass;
+  if (stop_at_hub) hub_unload_phase = HubUnloadPhase::kWaiting;
   motor::run(Dir::kRetract, cfg().unload_speed);
   enter(State::kUnloading, "pulling back");
 }
@@ -882,7 +943,7 @@ void startFeedingEpisode(bool push = false) {
     return;
   }
   motor::run(Dir::kFeed, cfg().buffer_speed);
-  enter(State::kFeeding, "buffer empty: topping up");
+  enter(State::kFeeding, "buffer empty: refilling");
 }
 
 // ---- Refill assist ----
@@ -987,8 +1048,7 @@ void nofeedTick() {
        "is not coming through the feeder (extruder grinding or clogged, new filament not taken in, "
        "or the carriage sensor stuck)",
        pn(), used);
-  if (cfg().pause_on_stuck) {
-    moonraker::sendGcode("PAUSE");
+  if (cfg().notify_on_stuck) {
     String body = String(pn()) + tr(" 已經擠出 ", " has extruded ") + String(used, 0) +
                   tr("mm，喂竹器一直沒有輔助進料：請檢查擠出機有沒有吃料",
                      " mm and the feeder never topped up: check that the extruder takes filament");
@@ -1242,7 +1302,7 @@ const char *testRefusal() {
   if (!s.in2) return "no_filament";
   if (motor::isMoving() || !(state == State::kReady || state == State::kStaged)) return "busy";
   moonraker::Snapshot k1 = moonraker::snapshot();
-  if (!cfg().k1_enabled || !k1.fresh) return "k1_link";
+  if (!(k1.via_usb || cfg().k1_enabled) || !k1.fresh) return "k1_link";
   if (printerHasActivePrint()) return "k1_printing";
   // Every test needs the K1 extruder to hold the far end of the filament.
   if (k1.ext_sensor_present && !k1.ext_sensor) return "k1_empty";
@@ -1675,13 +1735,13 @@ void ptestTick(uint32_t now) {
         ptest_commanded += kPtestTailStepMm;
         break;
       }
-      ptest_msg = "hold " + ptestValueName(ptest_value) + ": last top-up";
+      ptest_msg = "hold " + ptestValueName(ptest_value) + ": last refill";
       bool done = topup_seq != ptest_seq && state == State::kReady && !motor::isMoving() &&
                   !moonraker::gcodeBusy();
       if (!done) {
         ptest_gcode_done_ms = 0;
         if (now - ptest_phase_ms > kPtestWatchMs) {
-          logf("pressure test hold %s: the last top-up did not finish",
+          logf("pressure test hold %s: the last refill did not finish",
                ptestValueName(ptest_value).c_str());
           ptestValueDone(false);
         }
@@ -1719,29 +1779,32 @@ void ptestTick(uint32_t now) {
 void flushBufferSummary(uint32_t now) {
   if (!buf_cycles) return;
   if (now - buf_window_ms < kBufSummaryMs && now - buf_last_cycle_ms < kBufQuietMs) return;
-  logf("buffer: %u top-ups, %.0f mm in %.1f s", (unsigned)buf_cycles, buf_cycle_mm,
-       (buf_last_cycle_ms - buf_window_ms) / 1000.0f);
+  logf("buffer: %u %s, %.0f mm in %.1f s, comb %lu edges", (unsigned)buf_cycles,
+       buf_cycles == 1 ? "refill" : "refills", buf_cycle_mm,
+       (buf_last_cycle_ms - buf_window_ms) / 1000.0f, (unsigned long)buf_cycle_comb_edges);
   buf_cycles = 0;
   buf_cycle_mm = 0;
+  buf_cycle_comb_edges = 0;
 }
 
 // ---- Per-state updates ----
 
 void updateFeeding(const io::Sensors &s, bool in1_fall) {
+  if (in1_fall) {
+    tail_passed = true;
+    enterRunout("filament cleared IN1", s.in2);
+    return;
+  }
   if (!s.in2) {
     enterRunout("runout: printer handles it");
     return;
-  }
-  if (in1_fall) {
-    tail_passed = true;
-    logf("tail passed the inlet sensor");
   }
   float fed = pos() - episode_start_pos;
   if (printerHeaterOff()) {
     // The printer turned its heater off in the middle of a top-up: the print is ending and the
     // printer will not take this filament (see printerHeaterOff).
     motor::stop();
-    logf("buffer: top-up stopped after %.0f mm, %s turned its heater off", fed, pn());
+    logf("buffer: refill stopped after %.0f mm, %s turned its heater off", fed, pn());
     buffer_blocked = TopUpHold::kHeaterOff;
     enter(State::kReady, String(pn()) + " heater off");
     return;
@@ -1799,6 +1862,7 @@ void updateFeeding(const io::Sensors &s, bool in1_fall) {
         buf_cycles++;
         stats::addTopUps(1, fed);
         buf_cycle_mm += fed;
+        buf_cycle_comb_edges += last_topup.edges;
         buf_last_cycle_ms = millis();
         arrow_full_until_ms = millis() + kArrowFullMs;
         if (refill_assist) {
@@ -1832,11 +1896,12 @@ void updateFeeding(const io::Sensors &s, bool in1_fall) {
   if (!tail_passed && bufferEmpty(s) && fed > stuckLimitMm()) {
     stats::addStuck();
     enterAlarm(State::kStuck, "fed " + String(fed, 0) + "mm, buffer still empty");
-    if (cfg().pause_on_stuck && !testActive()) {
-      if (moonraker::isPrinting()) moonraker::sendGcode("PAUSE");
-      moonraker::notify(tr("PBF: 卡料", "PBF: jam"),
-                        tr("輔助進料後緩衝沒有回來，請檢查線盤或路徑",
-                           "The buffer did not refill after a top-up: check the spool and the path"));
+    if (!testActive()) {
+      if (cfg().notify_on_stuck) {
+        moonraker::notify(tr("PBF: 卡料", "PBF: jam"),
+                          tr("輔助進料後緩衝沒有回來，請檢查線盤或路徑",
+                             "The buffer stayed empty after a refill: check the spool and the path"));
+      }
     }
     return;
   }
@@ -1853,6 +1918,7 @@ bool updateHubUnload(const io::Sensors &s) {
   if (hub_unload_phase == HubUnloadPhase::kExtra) {
     if (in2_cleared || !motor::isMoving()) {
       motor::halt();
+      unload_result = in2_cleared ? "in2" : "hub";
       enter(s.in2 ? State::kStaged : State::kUnloaded,
             in2_cleared ? "stopped at IN2 after Hub Main" : "Hub Main extra retraction done");
       io::beep(2);
@@ -1862,6 +1928,12 @@ bool updateHubUnload(const io::Sensors &s) {
 
   const auto reading = hubReading(io::hubState());
   if (reading.source != hub_unload_source) {
+    if (unload_at_hub) {
+      motor::halt();
+      unload_result = "hub_lost";
+      enter(s.in2 ? State::kStaged : State::kUnloaded, "Hub reading lost during unload");
+      return true;
+    }
     hub_unload_phase = HubUnloadPhase::kBypass;
     return false;
   }
@@ -1869,6 +1941,7 @@ bool updateHubUnload(const io::Sensors &s) {
   // A tie is ambiguous because the two sensors are debounced independently.
   if (in2_cleared) {
     motor::halt();
+    unload_result = "fault";
     stats::addUnloadJam();
     const char *why = main_on ? "IN2 cleared before Hub Main" : "IN2 and Hub Main cleared together";
     enterAlarm(State::kError, why);
@@ -1883,6 +1956,7 @@ bool updateHubUnload(const io::Sensors &s) {
     motor::moveMm(Dir::kRetract, extra, cfg().unload_speed);
     message = "Hub Main clear: extra retract";
   } else {
+    unload_result = "hub";
     enter(s.in2 ? State::kStaged : State::kUnloaded, "stopped at Hub Main");
     io::beep(2);
   }
@@ -1894,7 +1968,7 @@ void updateUnloading(const io::Sensors &s) {
   if (updateHubUnload(s)) return;
   if (!unload_past_gear) {
     if (!s.in2) {
-      const bool stop_at_in2 = cfg().stop_unload_at_in2;
+      const bool stop_at_in2 = unload_runout || cfg().stop_unload_at_in2;
       // Stop timer-driven steps before calibration logging or flash writes.
       if (stop_at_in2) motor::halt();
       unload_past_gear = true;
@@ -1910,6 +1984,7 @@ void updateUnloading(const io::Sensors &s) {
         }
       }
       if (stop_at_in2) {
+        unload_result = "in2";
         enter(State::kUnloaded, "stopped at IN2");
         io::beep(2);
         return;
@@ -1917,6 +1992,7 @@ void updateUnloading(const io::Sensors &s) {
     }
   } else if (unload_gear_pos - pos() >= kUnloadExtraMm) {
     motor::stop();
+    unload_result = "in2";
     enter(State::kUnloaded, "pull out or reload");
     io::beep(2);
     return;
@@ -1925,7 +2001,11 @@ void updateUnloading(const io::Sensors &s) {
   // last kUnloadExtraMm, even when the tip cleared the gear just short of the limit.
   if (moved >= unload_limit_mm && !(unload_full && unload_past_gear)) {
     motor::stop();
-    if (s.in2 && unload_full) {
+    if (unload_runout || unload_at_hub) {
+      unload_result = "distance_limit";
+      enter(s.in2 ? State::kStaged : State::kUnloaded, "expected unload sensor did not clear");
+    } else if (s.in2 && unload_full) {
+      unload_result = "fault";
       // Asked to unload completely and the tip never reached the gear: it is jammed, usually the
       // shaped tip catching on the way back. Say so instead of stopping quietly - pulling the
       // filament by hand at this point is what gets it out.
@@ -1944,6 +2024,7 @@ void updateUnloading(const io::Sensors &s) {
     return;
   }
   if (!motor::isMoving()) {
+    unload_result = "stopped";
     enter(s.in2 ? State::kStaged : State::kUnloaded, "unload stopped");
     return;
   }
@@ -2140,7 +2221,7 @@ void freeTick(uint32_t now) {
   bool printing = k1.fresh && k1.print_state == moonraker::PrintState::kPrinting;
   if (printing && topUpBlockRemainingMs(now)) {
     topup_block_until_ms = 0;
-    logf("%s started printing: unload guard cancelled, buffer top-ups restored", pn());
+    logf("%s started printing: unload guard cancelled, buffer refills restored", pn());
   }
   // Stale data must not keep the gear open: a feeder that is not holding is a feeder that does
   // nothing, because the printer then pulls filament straight off the spool through the gear.
@@ -2190,7 +2271,7 @@ void freeTick(uint32_t now) {
 // never answered since boot is most likely off.
 // The reason reads after the printer's name: "K1 heating".
 const char *k1Busy(const moonraker::Snapshot &k1) {
-  if (!cfg().k1_enabled || cfg().printer_host.isEmpty()) return "link off";
+  if (!printerLinkEnabled(k1)) return "link off";
   if (k1.print_state == moonraker::PrintState::kPrinting) return "printing";
   if (k1.print_state == moonraker::PrintState::kPaused) return "paused";
   if (k1.nozzle_target > 0) return "heating";
@@ -2283,6 +2364,7 @@ bool runPreloadState(const io::Sensors &s) {
 }
 
 void runState(const io::Sensors &s, uint32_t now, bool printer_automation) {
+  if (runout_waiting_for_gear && !s.in2) recordRunoutGearClear();
   // While unselected, a held key owns the motor until it is released.
   if (!printer_automation && manual_hold) return;
   if (serviceFollowCommand(s, now, printer_automation)) return;
@@ -2381,16 +2463,17 @@ void runState(const io::Sensors &s, uint32_t now, bool printer_automation) {
       break;
 
     case State::kReady:
+      if (in1_fall) {
+        tail_passed = true;
+        enterRunout("filament cleared IN1", s.in2);
+        break;
+      }
       if (!s.in2) {
         enterRunout(tail_passed ? "runout: printer handles it" : "filament gone");
         break;
       }
-      if (in1_fall) {
-        tail_passed = true;
-        message = "spool empty soon";
-        logf("tail passed the inlet sensor");
-      }
       if (!printer_automation) break;
+      if (moonraker::snapshot().refill_held) break;
       // Keep sensor transitions live, and let a print take over even with key locking off.
       if (waiting_for_up && moonraker::snapshot().print_state != moonraker::PrintState::kPrinting) break;
       heldCarriageTick(s);
@@ -2401,7 +2484,7 @@ void runState(const io::Sensors &s, uint32_t now, bool printer_automation) {
         uint32_t blocked_ms = topUpBlockRemainingMs(now);
         if (blocked_ms) {
           if (!maybeStartFollowing()) {
-            message = "unload guard: no top-up, " + String((blocked_ms + 999) / 1000) + "s";
+            message = "unload guard: no refill, " + String((blocked_ms + 999) / 1000) + "s";
           }
         } else if (printerHeaterOff()) {
           if (buffer_blocked != TopUpHold::kHeaterOff) {
@@ -2414,7 +2497,7 @@ void runState(const io::Sensors &s, uint32_t now, bool printer_automation) {
         } else if (buffer_blocked != TopUpHold::kAnchor) {
           buffer_blocked = TopUpHold::kAnchor;
           message = anchor_waiting ? String("waiting for ") + pn() : String(pn()) + " extruder empty";
-          logf("buffer: not topping up, %s %s", pn(), anchor_reason);
+          logf("buffer: not refilling, %s %s", pn(), anchor_reason);
         }
       } else {
         maybeStartFollowing();
@@ -2430,9 +2513,13 @@ void runState(const io::Sensors &s, uint32_t now, bool printer_automation) {
       heldCarriageTick(s);  // a tube letting go of its fitting shows up here too
       if (!s.in2) {
         enterRunout(tail_passed ? "runout: printer handles it" : "filament gone");
+      } else if (manual_standby && !moonraker::isPrinting()) {
+        break;
       } else if (!cfg().standby) {
+        manual_standby = false;
         exitStandby("standby off");
       } else if (const char *why = k1Busy(moonraker::snapshot())) {
+        manual_standby = false;
         exitStandby(String(pn()) + " " + why);
       }
       break;
@@ -2497,6 +2584,7 @@ void stopAction(const char *why) {
       break;
     case State::kUnloading:
       motor::stop();
+      unload_result = "stopped";
       enter(s.in2 ? State::kStaged : State::kUnloaded, why);
       break;
     case State::kFeeding:  // a test was stopped during one of its top-ups
@@ -2564,12 +2652,12 @@ void backSingleClick() {
   unload_click_ms = millis();
 }
 
-void startFullUnload() {
+void startFullUnload(bool runout = false, bool stop_at_hub = false) {
   if (motor::isMoving()) motor::halt();
   unload_from_click = false;
   const float limit = fullUnloadLimit();
   logf("unload: full retract limit %.0f mm", limit);
-  startUnload(limit, true, true);
+  startUnload(limit, true, true, runout, stop_at_hub);
 }
 
 void backDoubleClick() {
@@ -2577,7 +2665,7 @@ void backDoubleClick() {
   startFullUnload();
 }
 
-void stageByUpDoubleClick() {
+void stageBuffer() {
   motor::halt();
   manual_hold = false;
   if (web_hold) web_hold_refused = true;
@@ -2587,6 +2675,10 @@ void stageByUpDoubleClick() {
   swallow_up = false;
   follow_blocked_by_key = true;
   enter(State::kStaged, "buffer paused (tube swap OK)");
+}
+
+void stageByUpDoubleClick() {
+  stageBuffer();
   logf("UP double click: back to STAGED");
 }
 
@@ -2764,7 +2856,8 @@ void serviceClicks() {
 }
 
 void handleKeys(bool printer_automation = true) {
-  bool print_active = cfg().k1_enabled && printerHasActivePrint();
+  const auto printer = moonraker::snapshot();
+  bool print_active = (printer.via_usb || cfg().k1_enabled) && printerHasActivePrint();
   if ((print_active || !printer_automation) && ui::menuActive()) {
     ui::menuClose();
     applyPressure();
@@ -2998,8 +3091,7 @@ void update() {
     settle();
   }
 
-  const bool macro_link = cfg().macro_link_enabled;
-  const auto selection = macro_link ? moonraker::snapshot() : moonraker::Snapshot();
+  const auto selection = moonraker::snapshot();
   const bool printer_automation = !suspendUnselected(selection);
   handleKeys(printer_automation);
   serviceClicks();
@@ -3084,54 +3176,70 @@ String cmdLoad() {
   return {};
 }
 
-String cmdUnload() {
+void applyRefillHold() {
+  if (state == State::kFeeding || relaxing) {
+    motor::halt();
+    relaxing = false;
+    if (state == State::kFeeding) enter(State::kReady, "automatic refill held");
+  }
+}
+
+String cmdUnload(bool runout, bool stop_at_hub) {
   const String reason = motionLockReason("unload");
   if (!reason.isEmpty()) return reason;
   if (testActive()) return "Cannot unload while a feeder test is running.";
   if (busyForManual()) return String("Cannot unload in feeder state ") + stateName(state) + ".";
   if (ui::menuActive()) return "Close the settings menu before unloading.";
-  startFullUnload();
+  if ((runout || stop_at_hub) && !io::sensors().in2) return "No filament detected at the gear.";
+  if (stop_at_hub && !hub::mainPresent(hubReading(io::hubState()).state))
+    return "Hub Main must detect filament before a hub-stop unload.";
+  startFullUnload(runout, stop_at_hub);
   return {};
 }
 
-void cmdFeedDistance(float mm) {
-  if (refusedWhileLocked("feed by distance")) return;
+String cmdFeedDistance(float mm) {
+  if (refusedWhileLocked("feed by distance")) return "Feeder motion is locked.";
   if (busyForManual() || motor::isMoving() || !io::sensors().in2 || mm <= 0) {
     logf("feed by distance refused (needs filament at the gear, motor idle, no alarm)");
-    return;
+    return "Load requires filament at the gear, an idle motor, and no alarm.";
   }
   logf("feed by distance %.0f mm", mm);
   startLoad(mm, false);
+  return {};
 }
 
-void cmdUnloadDistance(float mm) {
-  if (refusedWhileLocked("retract by distance")) return;
+String cmdUnloadDistance(float mm) {
+  if (refusedWhileLocked("retract by distance")) return "Feeder motion is locked.";
   if (busyForManual() || mm <= 0) {
     logf("retract by distance refused");
-    return;
+    return "Cannot unload by distance in the current feeder state.";
   }
   if (motor::isMoving()) motor::halt();
   manual_hold = web_hold = false;
   logf("retract by distance %.0f mm", mm);
   startUnload(mm, false);
+  return {};
 }
 
-void cmdHold(bool feed) {
-  if (!moonraker::automationAllowed()) return;
+String cmdHold(bool feed) {
+  if (!moonraker::automationAllowed()) return "Feeder motion is locked.";
   web_hold_deadline = millis() + kWebHoldTimeoutMs;
-  if (web_hold || web_hold_refused) return;  // keep-alive of an accepted or refused press
+  if (web_hold) return {};  // keep-alive of an accepted press
+  if (web_hold_refused) return "Hold motion was refused. Release and try again.";
   last_wake_ms = millis();
   if (state == State::kStandby) exitStandby("web hold");
   if (refusedWhileLocked("hold")) {
     web_hold_refused = true;
-    return;
+    return "Feeder motion is locked.";
   }
   if (!busyForManual()) startManualHold(feed, kWebHoldSpeed, "web");
   web_hold = manual_hold;
   if (!web_hold) {
     web_hold_refused = true;
     logf("hold refused in state %s", stateName(state));
+    return String("Cannot hold in feeder state ") + stateName(state) + ".";
   }
+  return {};
 }
 
 void cmdHoldStop() {
@@ -3146,6 +3254,93 @@ void cmdStop() {
   manual_hold = false;
   web_hold = false;
   clearAlarmAndSettle();
+}
+
+bool canResumeBuffer(const moonraker::Snapshot &printer) {
+  return bufferOverride(state) && buffer_resume.valid &&
+         pos() >= buffer_resume.feeder_pos - 0.5f &&
+         printer.extruder_pos >= buffer_resume.extruder_pos - 0.5f &&
+         (!printer.ext_sensor_present || printer.ext_sensor);
+}
+
+String cmdChangeState(const String &action) {
+  using PrintState = moonraker::PrintState;
+  const bool recover = action == "recover";
+  const bool preload = action == "preload";
+  const bool standby = action == "standby";
+  const bool fault = state == State::kError || state == State::kStuck;
+  const bool was_free = state == State::kFree;
+  const bool was_following = state == State::kFollowing;
+  const auto printer = moonraker::snapshot();
+  if (state == State::kNoDriver || !motor::driverOk()) return "Motor power is unavailable.";
+  if (recover && state != State::kError && state != State::kStuck)
+    return "There is no feeder alarm to clear.";
+  if (preload && state != State::kInsertWait) return "Preload retry requires PUSH IN.";
+  if (!recover && !preload && state != State::kReady && !bufferOverride(state)
+      && !((standby || action == "ready") && (fault || state == State::kTailOut || state == State::kStandby)))
+    return String("Cannot change buffer state from ") + stateName(state) + ".";
+  if (!printer.fresh || !printer.klippy_ready || printer.print_state == PrintState::kUnknown ||
+      printer.print_state == PrintState::kPrinting ||
+      (preload && printer.print_state == PrintState::kPaused))
+    return recover ? "Wait until the printer pauses or becomes idle before clearing the alarm."
+                   : "Wait for an idle printer, or pause the print before changing the buffer state.";
+  if ((motor::isMoving() && !was_following) || manual_hold || web_hold ||
+      testActive() || ui::menuActive())
+    return "Wait for feeder motion and tests to finish and close the settings menu.";
+  if (recover) {
+    cmdStop();
+    return {};
+  }
+  if (!moonraker::automationAllowed(printer)) return "Select this feeder in Klipper first.";
+  if (fabsf(printer.extruder_velocity) > kFollowStopMmS ||
+      ((was_free || was_following) && printer.age_ms > kFollowMaxAgeMs) ||
+      up_click_pending || back_click_pending)
+    return "Wait for the extruder and pending feeder actions to stop.";
+  const auto &s = io::sensors();
+  if (preload) {
+    if (s.in2) startPreload();
+    else if (s.in1) startInsert();
+    else return "No filament at the inlet or gear.";
+    return {};
+  }
+  if (!s.in2 && !standby) return "No filament at the feeder gear.";
+  if (action == "ready" && !fault && state != State::kTailOut && state != State::kStandby
+      && state != State::kReady && !canResumeBuffer(printer))
+    return "Resume requires filament still in place after leaving READY.";
+  follow_command_armed = false;
+  follow_blocked_by_key = true;
+  const auto resume_point = buffer_resume;
+  if (was_free) exitFree("gripped for buffer state change", true);
+  if (action == "stage") {
+    stageBuffer();
+    if (was_free) buffer_resume = resume_point;
+  } else if (standby) {
+    if (fault) cmdStop();
+    motor::release();
+    manual_standby = true;
+    enter(State::kStandby, "manual standby");
+    ++manual_buffer_reset;
+  } else {
+    if (fault) cmdStop();
+    manual_standby = false;
+    if (was_following) motor::halt();
+    if (state != State::kReady) enter(State::kReady, "buffer resumed");
+    ++manual_buffer_reset;
+  }
+  return {};
+}
+
+bool idleForRestart() {
+  return !motor::isMoving() && !actionRunning() && !manual_hold && !web_hold;
+}
+
+void onUsbLinkLost() {
+  follow_command_armed = false;
+  if (!localMotionInProgress() &&
+      (motor::isMoving() || actionRunning() || testActive() || web_hold)) {
+    motor::halt();
+    stopAction("USB host disconnected");
+  }
 }
 
 String cmdMove(float mm) {
@@ -3178,6 +3373,21 @@ void cmdFullTest() {
   startFullTest();
 }
 
+String cmdUsbSetupTest(const String &action) {
+  if (action == "test_stop") {
+    if (testActive()) stopTests("cancelled");
+    return {};
+  }
+  if (testActive()) return "A setup test is already running.";
+  const String reason = motionLockReason("setup test");
+  if (!reason.isEmpty()) return reason;
+  if (action == "fulltest") startFullTest();
+  else if (action == "btest") startBufferTest();
+  else if (action == "ptest") startPressureTest();
+  else return "Unknown setup test.";
+  return testActive() ? String() : message;
+}
+
 void cmdNotifyTest() {
   logf("sending a test notification to %s (Mobileraker)", pn());
   moonraker::notify(tr("PBF 測試", "PBF test"), tr("喂竹器推播正常", "Feeder notifications work"));
@@ -3203,6 +3413,7 @@ void printStatus(Print &out) {
 
 void appendStatusJson(String &out) {
   const io::Sensors &s = io::sensors();
+  const auto k1 = moonraker::snapshot();
   out += "\"state\":";
   logbuf::appendJsonString(out, stateName(state));
   out += ",\"msg\":";
@@ -3227,6 +3438,11 @@ void appendStatusJson(String &out) {
   logbuf::appendJsonString(out, currentHint().c_str());
   out += ",\"in1\":" + String(s.in1 ? 1 : 0);
   out += ",\"in2\":" + String(s.in2 ? 1 : 0);
+  out += ",\"runout_event\":" + String(runout_event);
+  out += ",\"manual_buffer_reset\":" + String(manual_buffer_reset);
+  out += ",\"unload_sequence\":" + String(unload_sequence);
+  out += ",\"unload_result\":";
+  logbuf::appendJsonString(out, unload_result);
   const auto local_hub = io::hubState();
   const bool hub_connected = local_hub != hub::State::kUnavailable;
   const auto hub_state = hubReading(local_hub).state;
@@ -3246,6 +3462,7 @@ void appendStatusJson(String &out) {
   out += ",\"buf_rest\":" + String(s.buf_rest ? 1 : 0);
   out += ",\"buf_full\":" + String(bufferFull(s) ? 1 : 0);
   out += ",\"comb_edges\":" + String(io::bufPosEdges());
+  out += ",\"can_resume_buffer\":" + String(canResumeBuffer(k1) ? "true" : "false");
   out += ",\"topup\":{\"home_mm\":" + String(last_topup.home_mm, 1) +
          ",\"over_mm\":" + String(last_topup.over_mm, 1) +
          ",\"last_edge_mm\":" + String(last_topup.last_edge_mm, 1) +
@@ -3262,7 +3479,6 @@ void appendStatusJson(String &out) {
   out += ",\"current_ma\":" + String(motor::currentMa());
   out += ",\"alarm\":" + String(io::alarmActive() ? 1 : 0);
   out += ",\"menu\":" + String(ui::menuActive() ? 1 : 0);
-  moonraker::Snapshot k1 = moonraker::snapshot();
   out += ",\"k1\":";
   logbuf::appendJsonString(out, moonraker::statusText().c_str());
   out += ",\"k1_printing\":" + String(k1.fresh && k1.print_state == moonraker::PrintState::kPrinting ? 1 : 0);

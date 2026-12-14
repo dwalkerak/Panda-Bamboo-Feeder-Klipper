@@ -108,13 +108,14 @@ button.test.run{border-color:var(--warn);color:var(--warn)}
   <div class="btns" style="margin-top:8px">
     <button class="warn" data-cmd="stop">停止／解除警報</button>
     <button id="freebtn" data-cmd="free">放開齒輪</button>
+    <button id="statebtn" data-cmd="stage" disabled>暫停緩衝補料</button>
     <button data-cmd="beep">測試蜂鳴器</button>
   </div>
   <div id="actmsg" style="min-height:1.4em;margin-top:8px;font-weight:600"></div>
   <p class="mut" data-en="Path length calibration is automatic by default; with “Lock load/unload distances” ticked, full loads and unloads use only your distances and never rewrite them.<br>
   Release gear: the motor is switched off so the gear spins freely and the printer pulls the filament out itself (for tip forming). It grips again after the timeout or on any key.
   <code>M117 PBF:FREE</code> in the unload G-code releases it automatically, and a bare <code>M117</code> at the end grips again
-  — for 60 s after FREE there are no automatic top-ups; if %P starts a real print, that guard ends at once and top-ups resume.
+  — for 60 s after FREE there are no automatic refills; if %P starts a real print, that guard ends at once and refills resume.
   Before a load or a long retraction, <code>M117 PBF:FOLLOW</code> keeps both sides in sync in either direction;
   upper or lower case both work. Without a FREE marker, a followed retraction longer than the set length also switches to release.">路徑長度校準預設是自動的；勾選「鎖定進退料距離」後，完整進退料都只用你設定的距離，不再自動改寫。<br>
   放開齒輪：馬達斷電讓齒輪空轉，印表機自己把料拉出來（尖端成形用）。逾時或按任一鍵就會夾回來。
@@ -178,7 +179,8 @@ button.test.run{border-color:var(--warn);color:var(--warn)}
   <div class="row" id="keyrow" style="margin:6px 0" hidden><button type="button" id="keyclr">清除 API key</button><span class="mut">留空儲存＝不變</span></div>
   <label>耗材感測器（判斷料到擠出機）<select name="sensor"></select></label>
   <label>列印中鎖定按鍵與網頁進退料<input type="checkbox" name="lock_printing"></label>
-  <label>卡料時暫停 %P 並推播<input type="checkbox" name="pause_on_stuck"></label>
+  <label>卡料時暫停 %P<input type="checkbox" name="pause_on_stuck"></label>
+  <label>卡料時推播<input type="checkbox" name="notify_on_stuck"></label>
   <label>列印中擠出這麼多還沒輔助進料就警報 (mm，0＝關閉)<input type="number" name="nofeed_mm" min="0" max="2000"></label>
   <label>進料到擠出機自動停（耗材感測器）<input type="checkbox" name="stop_at_extruder"></label>
   <label>感測器偵測到料後再送 (mm，最多 5000)<input type="number" name="extruder_extra_mm" min="0" max="5000"></label>
@@ -213,6 +215,18 @@ button.test.run{border-color:var(--warn);color:var(--warn)}
   <label>名稱 (SSID)<input name="ssid" autocomplete="off"></label>
   <label>密碼<input name="pass" type="password" autocomplete="new-password"></label>
   <div class="row" style="margin-top:10px"><button type="submit">儲存並重新開機</button></div>
+</form>
+<form id="hotspot">
+  <h3>本機 WiFi 熱點</h3>
+  <label>熱點名稱 (SSID)<input name="hotspot_ssid" maxlength="32" autocomplete="off" placeholder="PBF-xxxx"></label>
+  <label>熱點密碼<input name="hotspot_password" type="password" minlength="8" maxlength="63" autocomplete="new-password"></label>
+  <label>連上外部網路時關閉熱點<input name="disable_hotspot_on_sta" type="checkbox"></label>
+  <label>連上 USB 時關閉 WiFi<input name="disable_wifi_on_usb" type="checkbox"></label>
+  <div class="row" style="margin-top:10px">
+    <button type="submit">儲存熱點設定</button>
+    <button type="button" id="hotspot-clear" hidden>恢復預設熱點密碼</button>
+  </div>
+  <p id="hotspot-msg" class="mut" role="status"></p>
 </form></div>
 
 <div class="card"><h2>韌體更新</h2>
@@ -249,13 +263,13 @@ const EN_TEXT={'連線中…':'Connecting…','入料口':'Inlet','齒輪':'Gear
 '緩衝停駐量 (mm)':'Buffer parking amount (mm)','卡料判定長度 (mm)':'Jam length (mm)','預載長度 (mm)':'Preload length (mm)',
 '空閒時放鬆馬達':'Release motor when idle','%P 閒置時省電待機（放開齒輪）':'Standby while %P is idle (gear released)',
 '閒置多久進入省電待機 (分鐘)':'Idle time before standby (min)','馬達方向反轉':'Reverse motor direction','每 mm 步數':'Steps per mm',
-'輔助進料速度 (mm/s)':'Top-up speed (mm/s)','手動送料速度 (mm/s)':'Manual feed speed (mm/s)','退料速度 (mm/s)':'Retract speed (mm/s)',
+'輔助進料速度 (mm/s)':'Refill speed (mm/s)','手動送料速度 (mm/s)':'Manual feed speed (mm/s)','退料速度 (mm/s)':'Retract speed (mm/s)',
 '螢幕亮度：一般 (%)':'Screen brightness: normal (%)','螢幕亮度：待命 READY (%)':'Screen brightness: READY (%)',
-'螢幕亮度：輔助進料時 (%)':'Screen brightness: during top-ups (%)','蜂鳴器':'Buzzer','啟用':'Enabled',
+'螢幕亮度：輔助進料時 (%)':'Screen brightness: during refills (%)','蜂鳴器':'Buzzer','啟用':'Enabled',
 '印表機名稱（英數，最多 12 字）':'Printer name (letters and digits, max 12)','%P 位址（IP 或主機名稱）':'%P address (IP or host name)',
 '連接埠（Moonraker，通常 7125）':'Port (Moonraker, usually 7125)','API key（Moonraker 拒絕連線時才需要）':'API key (only if Moonraker refuses the feeder)',
 '清除 API key':'Clear API key','留空儲存＝不變':'Empty = keep the stored key','耗材感測器（判斷料到擠出機）':'Filament sensor (filament at the extruder)',
-'列印中鎖定按鍵與網頁進退料':'Lock keys and web moves while printing','卡料時暫停 %P 並推播':'On a jam, pause %P and notify',
+'列印中鎖定按鍵與網頁進退料':'Lock keys and web moves while printing','卡料時暫停 %P':'Pause on Jam','卡料時推播':'Notify on Jam',
 '列印中擠出這麼多還沒輔助進料就警報 (mm，0＝關閉)':'No-feed alarm after this much extrusion (mm, 0 = off)',
 '進料到擠出機自動停（耗材感測器）':'Stop loading at the extruder (filament sensor)','感測器偵測到料後再送 (mm，最多 5000)':'Feed on after the sensor triggers (mm, max 5000)',
 '路徑校準餘裕 (mm)':'Path calibration margin (mm)','鎖定進退料距離（禁止自動校準）':'Lock load/unload distances (no auto calibration)',
@@ -274,6 +288,10 @@ const EN_TEXT={'連線中…':'Connecting…','入料口':'Inlet','齒輪':'Gear
 '沒有訊號時靠回抽長度判斷':'Without a marker, detect unloads by retraction length','判定為退料的回抽長度 (mm)':'Retraction that counts as an unload (mm)',
 '耗材用完時推播':'Notify when the filament runs out','測試推播':'Test notification','需要 Mobileraker Companion':'Needs Mobileraker Companion',
 '儲存設定':'Save settings','名稱 (SSID)':'Name (SSID)','密碼':'Password','儲存並重新開機':'Save and restart',
+'本機 WiFi 熱點':'Local Wi-Fi Hotspot','熱點名稱 (SSID)':'Hotspot Name (SSID)','熱點密碼':'Hotspot Password',
+'連上外部網路時關閉熱點':'Disable Hotspot when Connected to Remote Network',
+'連上 USB 時關閉 WiFi':'Disable Wi-Fi when Connected to USB',
+'儲存熱點設定':'Save Hotspot Settings','恢復預設熱點密碼':'Restore Default Hotspot Password',
 '韌體更新':'Firmware update','上傳':'Upload','選擇 firmware.bin 上傳，完成後會自動重新開機。':'Choose firmware.bin to upload. The feeder restarts when it is done.'};
 if(EN){
   document.documentElement.lang='en';document.title='PBF feeder';
@@ -328,6 +346,13 @@ async function refresh(){
     if(sk!==sensorsKey&&document.activeElement!==$('#cfg').sensor){sensorsKey=sk;sensors=s.sensors||{};fillSensors()}
     const fb=$('#freebtn');fb.textContent=s.free?L('夾住齒輪','Grip gear'):L('放開齒輪','Release gear');fb.dataset.cmd=s.free?'grip':'free';
     fb.className=s.free?'orange':'';fb.disabled=!!s.macro_link_motion_locked||(!s.free&&!s.can_free);
+    const sb=$('#statebtn'),recover=s.state==='ERROR'||s.state==='STUCK!',resume=s.state==='STAGED',preload=s.state==='PUSH IN';
+    sb.dataset.cmd=recover?'recover':resume?'ready':preload?'preload':'stage';
+    sb.textContent=recover?L('解除警報','Recover feeder'):resume?L('恢復緩衝補料','Resume buffer')
+      :preload?L('重試預載','Retry preload'):L('暫停緩衝補料','Stage feeder');
+    sb.disabled=!s.driver||(!!s.moving&&s.state!=='FOLLOW')||!!s.test||!!s.menu||!!s.k1_printing||
+      (!recover&&(!!s.macro_link_motion_locked||s.k1==='paused'||s.k1==='USB: paused'||
+        (resume?!s.can_resume_buffer:preload?!(s.in1||s.in2):!['READY','FREE','FOLLOW'].includes(s.state))));
     document.querySelectorAll('.lockable').forEach(b=>b.disabled=!!s.macro_link_motion_locked||!!s.locked);
     showTests(s);
     $('#lockmsg').textContent=P(s.macro_link_motion_locked?L('Klipper 尚未選取本機：網頁進退料已鎖定（停止仍可使用）','Klipper has not selected this feeder. Web motion controls are locked. Stop still works.')
@@ -340,17 +365,17 @@ async function refresh(){
     $('#info').textContent=(s.moving?L('馬達運轉中','motor running')+sep:'')
       +L(`本次移動 ${s.move_mm}mm・壓力 L${s.pressure}（${s.current_ma}mA）・位置 ${s.pos}mm・退料訊號 `,
          `last move ${s.move_mm} mm · pressure L${s.pressure} (${s.current_ma} mA) · position ${s.pos} mm · unload signal `)+unloadSig
-      +(s.topup_block_s?sep+L(`輔助進料保護 ${s.topup_block_s}s`,`top-up guard ${s.topup_block_s} s`):'')
+      +(s.topup_block_s?sep+L(`輔助進料保護 ${s.topup_block_s}s`,`refill guard ${s.topup_block_s} s`):'')
       +(s.refill?sep+(s.refill===2?L('續料：推新料進擠出機中','refill: pushing the new filament into the extruder')
                                   :L('續料：等接頭到擠出機','refill: waiting for the joint to reach the extruder')):'')
-      +(s.nofeed_used>=30?sep+L(`已擠出 ${s.nofeed_used}mm 沒輔助進料`,`${s.nofeed_used} mm extruded without a top-up`):'')
+      +(s.nofeed_used>=30?sep+L(`已擠出 ${s.nofeed_used}mm 沒輔助進料`,`${s.nofeed_used} mm extruded without a refill`):'')
       +(s.state==='STANDBY'?sep+L(`${PN} 加熱、列印或按任一鍵就會喚醒`,`${PN} heating, printing or any key wakes it`)
         :s.standby_in_s>=0?sep+L(`${mmss(s.standby_in_s)} 後省電待機`,`standby in ${mmss(s.standby_in_s)}`):'')
       +sep+`WiFi ${s.wifi_mode} ${s.ip}${s.rssi?L('（'+s.rssi+' dBm）',' ('+s.rssi+' dBm)'):''}`;
     if(s.stats){const t=s.stats;$('#stats').innerHTML=L(
       `送出 <b>${t.fed_m}</b> m・退回 <b>${t.pulled_m}</b> m・輔助進料 <b>${t.top_ups}</b> 次<br>`+
       `卡料警報 <b>${t.stuck_alarms}</b>・退料卡住 <b>${t.unload_jams}</b>・UART 干擾 <b>${t.uart_hiccups}</b>・通電 <b>${t.powered_h}</b> 小時`,
-      `Fed <b>${t.fed_m}</b> m · retracted <b>${t.pulled_m}</b> m · top-ups <b>${t.top_ups}</b><br>`+
+      `Fed <b>${t.fed_m}</b> m · retracted <b>${t.pulled_m}</b> m · <b>${t.top_ups}</b> ${t.top_ups===1?"refill":"refills"}<br>`+
       `Jam alarms <b>${t.stuck_alarms}</b> · unload jams <b>${t.unload_jams}</b> · UART glitches <b>${t.uart_hiccups}</b> · powered <b>${t.powered_h}</b> h`)+
       (t.stored?'':'<br><span style="color:var(--warn)">'+L('無法寫入 flash，只計算本次開機','Cannot write to flash: counting this boot only')+'</span>')}
   }catch(e){$('#msg').textContent=L('連線中斷，重試中…','Connection lost, retrying…')}
@@ -392,7 +417,7 @@ function showTests(s){
   if(r.travel_mm>0)lines.push(L(`活動件行程 <b>${r.travel_mm}</b>mm（離開原位前 ${r.home_mm}mm）→ 停駐量 ${r.overfeed_old} → <b>${r.overfeed}</b>mm，`+
     `外側保留 ${keep}mm 吸收回抽，每次輔助進料約 ${each}mm`,
     `Carriage travel <b>${r.travel_mm}</b> mm (${r.home_mm} mm before leaving home) → parking ${r.overfeed_old} → <b>${r.overfeed}</b> mm, `+
-    `${keep} mm left outside for retractions, about ${each} mm per top-up`));
+    `${keep} mm left outside for retractions, about ${each} mm per refill`));
   if(r.pressure)lines.push(L(`壓力級別 <b>L${r.pressure}</b>（${r.pressure_ma}mA）`,`Pressure level <b>L${r.pressure}</b> (${r.pressure_ma} mA)`)
     +(r.hold_ma?L(`・待機夾持 <b>${r.hold_ma}</b>mA`,` · holding <b>${r.hold_ma}</b> mA`):''));
   if(r.idle_release_fixed)lines.push(L('已關閉「空閒時放鬆馬達」：緩衝要齒輪夾住才會運作',
@@ -454,6 +479,13 @@ async function loadCfg(){
   // The key is never sent back: show only whether one is stored.
   f.api_key.value='';f.api_key.placeholder=c.api_key_set?L('已設定','stored'):L('未設定','not set');$('#keyrow').hidden=!c.api_key_set;
   $('#wifi').ssid.value=c.wifi_ssid||'';
+  const hotspot=$('#hotspot');
+  hotspot.hotspot_ssid.value=c.hotspot_ssid||'';
+  hotspot.hotspot_password.value='';
+  hotspot.hotspot_password.placeholder=c.hotspot_password_set?L('已設定','Stored'):L('使用預設密碼','Using Default');
+  hotspot.disable_hotspot_on_sta.checked=!!c.disable_hotspot_on_sta;
+  hotspot.disable_wifi_on_usb.checked=!!c.disable_wifi_on_usb;
+  $('#hotspot-clear').hidden=!c.hotspot_password_set;
   $('#load_mm').value=c.load_mm;$('#unload_mm').value=c.unload_mm;
 }
 // Hold buttons: the feeder stops by itself if the keep-alive stops arriving (e.g. WiFi drops).
@@ -488,16 +520,16 @@ $('#keyclr').onclick=async()=>{if(!confirm(L('清除 API key？','Clear the API 
 function cfgMsg(t){$('#cfgmsg').textContent=t;setTimeout(()=>$('#cfgmsg').textContent='',2000)}
 // A "?" only next to the settings that are easy to get wrong. One shared box opens under the row.
 const HELP=EN?{
-pressure:'Motor current for pushing during top-ups (L1 = 250 mA, +50 mA per level). Too low and the carriage is not pushed out, which shows up as false jam alarms; too high only makes the motor warmer. Let the pressure test choose it. Applies <b>immediately</b>.',
-move_level:'Current for loading, unloading and manual moves. These drag the filament through the whole tube and need far more force than a top-up; with “Same as pressure level” and a low pressure level, long moves tend to slip. Keeping L8 is recommended.',
+pressure:'Motor current for pushing during refills (L1 = 250 mA, +50 mA per level). Too low and the carriage is not pushed out, which shows up as false jam alarms; too high only makes the motor warmer. Let the pressure test choose it. Applies <b>immediately</b>.',
+move_level:'Current for loading, unloading and manual moves. These drag the filament through the whole tube and need far more force than a refill; with “Same as pressure level” and a low pressure level, long moves tend to slip. Keeping L8 is recommended.',
 hold_ma:'Current that holds the filament while the gear stands still. Too low and %P pulls the filament straight through the gear, so the buffer never reacts; too high and the motor runs warmer all print long. The pressure test finds the lowest value and adds a margin; it never exceeds the run current.',
-overfeed_mm:'How much more is fed after the carriage moves out, which decides where the buffer normally parks within its travel. More means more stock and fewer top-ups; but too close to the end of the travel leaves no room for %P’s retractions, and the pull lands on the tube fitting at the extruder. The buffer travel test sets it (travel minus 5 mm).',
-stuck_mm:'If a top-up feeds this much and the carriage is still home (not pushed out), it is a jam and the alarm goes off. Too small gives false alarms; too large means that if the tube comes off the extruder fitting, more filament is pushed into the loose tube.',
+overfeed_mm:'How much more is fed after the carriage moves out, which decides where the buffer normally parks within its travel. More means more stock and fewer refills; but too close to the end of the travel leaves no room for %P’s retractions, and the pull lands on the tube fitting at the extruder. The buffer travel test sets it (travel minus 5 mm).',
+stuck_mm:'If a refill feeds this much and the carriage is still home (not pushed out), it is a jam and the alarm goes off. Too small gives false alarms; too large means that if the tube comes off the extruder fitting, more filament is pushed into the loose tube.',
 idle_release:'When ticked, the gear spins freely whenever the feeder stops, so %P pulls filament from the spool straight through the gear and the buffer does nothing. <b>Leave it off to use the buffer.</b> To save power, use “Standby” below: it only lets go when %P certainly needs no filament.',
-invert_dir:'Tick it only after changing the motor or its wiring, when feeding runs backwards. Ticked by mistake, every load, unload and top-up runs the wrong way.',
+invert_dir:'Tick it only after changing the motor or its wiring, when feeding runs backwards. Ticked by mistake, every load, unload and refill runs the wrong way.',
 steps_mm:'Motor steps per 1 mm of filament; every distance is converted with it. Measured at about 250–261; do not change it without measuring.',
 api_key:'<b>Leave it empty</b> normally. Enter the Moonraker API key only when the status shows “refused (needs API key)”. A wrong key makes Moonraker refuse a connection that worked before. Saving it empty keeps the stored key.',
-sensor:'The switch sensor that tells whether the filament has reached the %P extruder. It drives “Stop loading at the extruder” and, when not printing, the rule “no top-ups while the extruder is empty”. Pick the one at the toolhead or extruder; a runout sensor next to the spool gives wrong answers. “Auto” prefers sensors named toolhead, extruder and the like.',
+sensor:'The switch sensor that tells whether the filament has reached the %P extruder. It drives “Stop loading at the extruder” and, when not printing, the rule “no refills while the extruder is empty”. Pick the one at the toolhead or extruder; a runout sensor next to the spool gives wrong answers. “Auto” prefers sensors named toolhead, extruder and the like.',
 nofeed_mm:'While printing, if %P extrudes this much and the feeder never tops up, it alarms like a jam (pausing and notifying as set). It means the filament is not coming through the feeder: the extruder slips, a refill did not join, or the carriage sensor is broken. Set 0 when you print without the buffer on purpose.',
 extruder_extra_mm:'With “Stop loading at the extruder” on, the feeder feeds this much more after the sensor sees the filament, and the load distance becomes a limit. About 10 mm when the sensor sits at the extruder; for a sensor far from it (next to the spool, say) enter that tube length.',
 lock_move_distance:'Unticked, a load that reaches the sensor recalibrates “Feed distance”, and full unloads learn their length. The full-unload limit is at least “Retract distance”. Ticked, only the two distances under Controls are used, and a full unload is limited by “Retract distance”. Tick it once the distances are right and should stay that way.',
@@ -569,6 +601,25 @@ $('#cfg').onsubmit=async e=>{
 $('#wifi').onsubmit=async e=>{
   e.preventDefault();if(!confirm(L('儲存 WiFi 設定並重新開機？','Save the WiFi settings and restart?')))return;
   await post('/api/wifi',{ssid:e.target.ssid.value,pass:e.target.pass.value});$('#msg').textContent=L('重新開機中…','Restarting…');
+};
+async function saveHotspot(changes){
+  const msg=$('#hotspot-msg');
+  try{
+    await post('/api/settings',changes);
+    msg.textContent=L('已儲存。名稱和密碼在熱點下次啟動時生效。','Saved. The name and password apply the next time the hotspot starts.');
+    await loadCfg();
+  }catch(e){msg.textContent=saveFailed(e)}
+}
+$('#hotspot').onsubmit=async e=>{
+  e.preventDefault();const f=e.target;
+  const changes={hotspot_ssid:f.hotspot_ssid.value,
+    disable_hotspot_on_sta:f.disable_hotspot_on_sta.checked?1:0,
+    disable_wifi_on_usb:f.disable_wifi_on_usb.checked?1:0};
+  if(f.hotspot_password.value)changes.hotspot_password=f.hotspot_password.value;
+  await saveHotspot(changes);
+};
+$('#hotspot-clear').onclick=()=>{
+  if(confirm(L('恢復預設熱點密碼？','Restore the default hotspot password?')))saveHotspot({hotspot_password:''});
 };
 $('#fwbtn').onclick=()=>{
   const f=$('#fwfile').files[0];if(!f)return;if(!confirm(L('上傳 '+f.name+' 並重新開機？','Upload '+f.name+' and restart?')))return;

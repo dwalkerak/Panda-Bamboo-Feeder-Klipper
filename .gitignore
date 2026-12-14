@@ -22,9 +22,12 @@
 /docs/en/*
 !/docs/en/user-guide.md
 !/docs/en/installation.md
+!/docs/en/Flash Instructions.md
+!/docs/en/Install BFF Host Instructions.md
 !/docs/en/tip-forming.md
 !/docs/en/tip-forming-generic.md
 !/docs/en/bff-macro-link.md
+!/docs/en/bff-usb-protocol.md
 !/docs/en/pbf-action.sh
 !/docs/images/
 /docs/images/*
@@ -46,6 +49,10 @@
 /panda-bff/*
 !/panda-bff/README.md
 !/panda-bff/pyproject.toml
+!/panda-bff/bamboo_feeder.cfg
+!/panda-bff/pbf-pause-recovery.cfg
+!/panda-bff/pbf-usb-action.sh
+!/panda-bff/pbf-manual-calibration.py
 !/panda-bff/src/
 /panda-bff/src/*
 !/panda-bff/src/panda_bff/
